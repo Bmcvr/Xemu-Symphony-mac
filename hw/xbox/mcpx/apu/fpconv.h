@@ -21,6 +21,7 @@
 #ifndef FLOATCONV_H
 #define FLOATCONV_H
 
+#include <math.h>
 #include <stdint.h>
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>

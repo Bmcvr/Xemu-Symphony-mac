@@ -31,6 +31,11 @@
 #ifndef ADPCM_DECODE_H
 #define ADPCM_DECODE_H
 
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 /********************************* 4-bit ADPCM decoder ********************************/
 
 #define CLIP(data, min, max) \
@@ -156,7 +161,8 @@ adpcm_decode_block_n(int16_t *outbuf, const uint8_t *inbuf, size_t inbufsize,
  * Returns number of converted composite samples (total samples divided by number of channels)
  */
 
-static int adpcm_decode_block (int16_t *outbuf, const uint8_t *inbuf, size_t inbufsize, int channels)
+static inline int adpcm_decode_block(int16_t *outbuf, const uint8_t *inbuf,
+                                     size_t inbufsize, int channels)
 {
     if (channels == 2) {
         return adpcm_decode_block_n(outbuf, inbuf, inbufsize, 2);

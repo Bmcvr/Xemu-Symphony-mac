@@ -23,13 +23,13 @@
 #include <string.h>
 #include <stddef.h>
 #include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 
-#include "hw/xbox/mcpx/apu/apu_regs.h"
-
-#define HRTF_SAMPLES_PER_FRAME  NUM_SAMPLES_PER_FRAME
+#define HRTF_SAMPLES_PER_FRAME  32
 #define HRTF_NUM_TAPS           31
 #define HRTF_MAX_DELAY_SAMPLES  42
 #define HRTF_BUFLEN             (HRTF_NUM_TAPS + HRTF_MAX_DELAY_SAMPLES)
@@ -310,7 +310,7 @@ hrtf_filter_convolve_moving(HrtfFilter *f,
     /* Taps in groups of four, padded with a zero tap 31. */
     enum { NG = HRTF_SAMPLES_PER_FRAME / 4, NKV = (HRTF_NUM_TAPS + 3) / 4 };
     /* coeff[ch][kv][n][j]: tap 4 * kv + j of output n */
-    QEMU_UNINITIALIZED float coeff[2][NKV][HRTF_SAMPLES_PER_FRAME][4];
+    float coeff[2][NKV][HRTF_SAMPLES_PER_FRAME][4];
     float cur[2][4 * NKV], tar[2][4 * NKV];
     float32x4_t c[2][NKV];
     const float32x4_t alpha = vdupq_n_f32(HRTF_PARAM_SMOOTH_ALPHA);
@@ -441,7 +441,7 @@ static inline void hrtf_filter_process(HrtfFilter *f,
      * inputs up front also makes in == out aliasing (the common call
      * pattern) explicitly safe.
      */
-    QEMU_UNINITIALIZED float lin[2][HRTF_BUFLEN + HRTF_SAMPLES_PER_FRAME];
+    float lin[2][HRTF_BUFLEN + HRTF_SAMPLES_PER_FRAME];
 
     for (int ch = 0; ch < 2; ch++) {
         const float *buf = f->ch[ch].buf;
