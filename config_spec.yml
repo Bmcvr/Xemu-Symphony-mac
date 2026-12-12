@@ -1,0 +1,508 @@
+general:
+  show_welcome:
+    type: bool
+    default: true
+  updates:
+    check:
+      type: bool
+      default: true
+  screenshot_dir: string
+  games_dir: string
+  skip_boot_anim: bool
+  # throttle_io: bool
+  last_viewed_menu_index: integer
+  user_token: string
+  snapshots:
+    shortcuts:
+      f5: string
+      f6: string
+      f7: string
+      f8: string
+    filter_current_game: bool
+
+input:
+  bindings:
+    port1_driver: string
+    port1: string
+    port2_driver: string
+    port2: string
+    port3_driver: string
+    port3: string
+    port4_driver: string
+    port4: string
+  peripherals:
+    port1:
+      peripheral_type_0: integer
+      peripheral_param_0: string
+      peripheral_type_1: integer
+      peripheral_param_1: string
+    port2:
+      peripheral_type_0: integer
+      peripheral_param_0: string
+      peripheral_type_1: integer
+      peripheral_param_1: string
+    port3:
+      peripheral_type_0: integer
+      peripheral_param_0: string
+      peripheral_type_1: integer
+      peripheral_param_1: string
+    port4:
+      peripheral_type_0: integer
+      peripheral_param_0: string
+      peripheral_type_1: integer
+      peripheral_param_1: string
+  gamecontrollerdb_path: string
+  auto_bind:
+    type: bool
+    default: true
+  # Radial dead zone applied to each analog stick, as a fraction of full
+  # deflection (0 = off, 0.4 = 40%). Stick input inside the zone reads as
+  # centred; beyond it the remaining travel is rescaled to the full range,
+  # so the outer edge still reaches 100%.
+  deadzone_left:
+    type: number
+    default: 0.0
+  deadzone_right:
+    type: number
+    default: 0.0
+  # Multiplier applied to every rumble command (0 = off, 1 = full
+  # strength). The per-controller 'enable_rumble' switch still gates it.
+  rumble_strength:
+    type: number
+    default: 1.0
+  # Deprecated: use 'enable_rumble' on the controller mapping settings instead
+  allow_vibration:
+    type: bool
+    default: true
+  background_input_capture: bool
+  keyboard_controller_scancode_map:
+    # Scancode reference : https://github.com/libsdl-org/SDL/blob/main/include/SDL_scancode.h
+    a:
+      type: integer
+      default: 4 # a
+    b:
+      type: integer
+      default: 5 # b
+    x:
+      type: integer
+      default: 27 # x
+    y:
+      type: integer
+      default: 28 # y
+    dpad_left:
+      type: integer
+      default: 80 # left
+    dpad_up:
+      type: integer
+      default: 82 # up
+    dpad_right:
+      type: integer
+      default: 79 # right
+    dpad_down:
+      type: integer
+      default: 81 # down
+    back:
+      type: integer
+      default: 42 # backspace
+    start:
+      type: integer
+      default: 40 # return
+    white:
+      type: integer
+      default: 30 # 1
+    black:
+      type: integer
+      default: 31 # 2
+    lstick_btn:
+      type: integer
+      default: 32 # 3
+    rstick_btn:
+      type: integer
+      default: 33 # 4
+    guide:
+      type: integer
+      default: 34 # 5
+    lstick_up:
+      type: integer
+      default: 8 # e
+    lstick_left:
+      type: integer
+      default: 22 # s
+    lstick_right:
+      type: integer
+      default: 9 # f
+    lstick_down:
+      type: integer
+      default: 7 # d
+    ltrigger:
+      type: integer
+      default: 26 # w
+    rstick_up:
+      type: integer
+      default: 12 # i
+    rstick_left:
+      type: integer
+      default: 13 # j
+    rstick_right:
+      type: integer
+      default: 15 # l
+    rstick_down:
+      type: integer
+      default: 14 # k
+    rtrigger:
+      type: integer
+      default: 18 # w
+  gamepad_mappings:
+    type: array
+    items:
+      gamepad_id: string
+      enable_rumble:
+        type: bool
+        default: true
+      # steel_battalion_mapping:
+      # ...
+      controller_mapping:
+        a:
+          type: integer
+          default: 0
+        b:
+          type: integer
+          default: 1
+        x:
+          type: integer
+          default: 2
+        y:
+          type: integer
+          default: 3
+        back:
+          type: integer
+          default: 4
+        guide:
+          type: integer
+          default: 5
+        start:
+          type: integer
+          default: 6
+        lstick_btn:
+          type: integer
+          default: 7
+        rstick_btn:
+          type: integer
+          default: 8
+        lshoulder:
+          type: integer
+          default: 9
+        rshoulder:
+          type: integer
+          default: 10
+        dpad_up:
+          type: integer
+          default: 11
+        dpad_down:
+          type: integer
+          default: 12
+        dpad_left:
+          type: integer
+          default: 13
+        dpad_right:
+          type: integer
+          default: 14
+        axis_left_x:
+          type: integer
+          default: 0
+        axis_left_y:
+          type: integer
+          default: 1
+        axis_right_x:
+          type: integer
+          default: 2
+        axis_right_y:
+          type: integer
+          default: 3
+        axis_trigger_left:
+          type: integer
+          default: 4
+        axis_trigger_right:
+          type: integer
+          default: 5
+        invert_axis_left_x:
+          type: bool
+          default: false
+        invert_axis_left_y:
+          type: bool
+          default: false
+        invert_axis_right_x:
+          type: bool
+          default: false
+        invert_axis_right_y:
+          type: bool
+          default: false
+
+display:
+  renderer:
+    type: enum
+    values: ["NULL", OPENGL, VULKAN]
+    default: VULKAN
+  vulkan:
+    validation_layers: bool
+    debug_shaders: bool
+    assert_on_validation_msg: bool
+    force_physical_device: string
+    # macOS on Apple silicon: the Vulkan driver. `auto` and `moltenvk`
+    # run MoltenVK; `kosmickrisp` opts in to Mesa KosmicKrisp on macOS 26
+    # and later (Metal presentation, Metal 4 GPU) and falls back to
+    # MoltenVK when it can't load or start, or after it failed in an
+    # earlier launch, until picked again in Settings; deterministic
+    # (-icount) and offscreen runs always use MoltenVK. Read once at
+    # launch (changing it requires a restart); a fallback never rewrites
+    # it.
+    driver:
+      type: enum
+      values: [auto, kosmickrisp, moltenvk]
+      default: auto
+    # macOS: compile MoltenVK's shaders with Metal fast math (on by
+    # default). Faster shader math, but the NV2A shaders count on IEEE
+    # infinities, NaNs and signed zeros and on two programs computing one
+    # position to the same bits, so it can lose HUD elements or misplace
+    # shadows and decals; off is exact. Read once at launch (restart to
+    # apply); an exported MVK_CONFIG_FAST_MATH_ENABLED wins. KosmicKrisp
+    # ignores it.
+    moltenvk_fast_math:
+      type: bool
+      default: true
+  metalfx_mode:
+    type: enum
+    values: ["off", spatial, temporal]
+    default: spatial
+  frame_interpolation:
+    type: enum
+    values: ["off", 2x, 4x]
+    default: "off"
+  quality:
+    # Internal render resolution relative to the guest's. Above 1 renders
+    # larger than native (supersampling); below 1 (0.25/0.5/0.75) renders
+    # smaller, which trades image detail for a real frame-rate gain.
+    surface_scale:
+      type: number
+      default: 1.0
+  filtering:
+    # How the guest frame is scaled up to the window. linear/nearest are
+    # the classic blits; fsr/bicubic/lanczos are upscalers that only do
+    # anything when the frame is actually enlarged.
+    type: enum
+    values: [linear, nearest, fsr, bicubic, lanczos]
+    default: linear
+  # RCAS sharpening strength for the fsr filter, 0 (off) to 1 (maximum)
+  fsr_sharpness:
+    type: number
+    default: 0.8
+  window:
+    # macOS only: which API presents the final frame + UI. `auto`
+    # selects Metal when the Vulkan renderer is configured, OpenGL
+    # otherwise. Selected once at startup (window type is fixed at
+    # creation); changing it — or switching renderer under the Metal
+    # backend — requires a restart.
+    presentation_backend:
+      type: enum
+      values: [auto, opengl, metal]
+      default: auto
+    fullscreen_on_startup: bool
+    fullscreen_exclusive: bool
+    startup_size:
+      type: enum
+      values: [last_used, 640x480, 720x480, 1280x720, 1280x800, 1280x960, 1920x1080, 2560x1440, 2560x1600, 2560x1920, 3840x2160]
+      default: 1280x960
+    last_width:
+      type: integer
+      default: 640
+    last_height:
+      type: integer
+      default: 480
+    vsync:
+      type: bool
+      default: true
+  ui:
+    show_menubar:
+      type: bool
+      default: true
+    show_notifications:
+      type: bool
+      default: true
+    hide_cursor:
+      type: bool
+      default: true
+    use_animations:
+      type: bool
+      default: true
+    # Pause the guest when the window loses focus and resume it on return
+    # (only the pause this option makes is undone, a manual pause stays).
+    pause_on_focus_loss:
+      type: bool
+      default: false
+    # Draw a small readout over the top-left of the viewport: the frame
+    # rate, plus CPU and GPU load on macOS.
+    show_fps:
+      type: bool
+      default: false
+    fit:
+      type: enum
+      values: [center, scale, stretch]
+      default: scale
+    aspect_ratio:
+      type: enum
+      values: [native, auto, 4x3, 16x9]
+      default: auto
+    scale:
+      type: float
+      default: 1
+    auto_scale:
+      type: bool
+      default: true
+  debug:
+    video:
+      transparency:
+        type: bool
+        default: false
+      x_pos:
+        type: number
+        default: 100.0
+      y_pos:
+        type: number
+        default: 100.0
+      x_winsize:
+        type: number
+        default: 600.0
+      y_winsize:
+        type: number
+        default: 150.0
+      advanced_tree_state:
+        type: bool
+        default: false
+  setup_nvidia_profile:
+    type: bool
+    default: true
+
+audio:
+  vp:
+    num_workers:
+      type: integer
+      default: 0  # 0 = 4 (voice partitions, run in turn on the APU thread)
+  use_dsp: bool
+  # Inline basic-block JIT for the C interpreter engine (AArch64
+  # POSIX hosts only — DSP56K_JIT_SUPPORTED, dsp56k_jit_arm64.h),
+  # on both DSP cores (GP and EP). On by default (2026-10-16); when
+  # supported and enabled it takes precedence over use_dsp_jit below,
+  # which still selects the engine on other hosts or with this off —
+  # see dsp_want_external_jit_engine() in dsp.c.
+  dsp_jit:
+    enabled:
+      type: bool
+      default: true
+  # Upstream dsp56300-subproject JIT execution engine. This default
+  # is fork-owned: upstream flipped it to false in fc13b78060
+  # ("Disable DSP JIT by default for first release") and the
+  # 2026-09-07 merge took the flip, which silently moved every
+  # platform's stock config onto the plain C interpreter. Restored
+  # to true 2026-09-08 so pre-merge behaviour holds everywhere.
+  # Re-check after any upstream merge that touches this file.
+  use_dsp_jit:
+    type: bool
+    default: true
+  hrtf:
+    type: bool
+    default: true
+  volume_limit:
+    type: number
+    default: 1
+
+net:
+  enable: bool
+  backend:
+    type: enum
+    values: [nat, udp, pcap]
+    default: nat
+  pcap:
+    netif: string
+  udp:
+    bind_addr:
+      type: string
+      default: 0.0.0.0:9368
+    remote_addr:
+      type: string
+      default: 1.2.3.4:9368
+  nat:
+    forward_ports:
+      type: array
+      items:
+        host: integer
+        guest: integer
+        protocol:
+          type: enum
+          values: [tcp, udp]
+          default: tcp
+
+sys:
+  mem_limit:
+    type: enum
+    values: ['64', '128', '256', '512']   # 256 and 512: experimental
+    default: '64'
+  avpack:
+    type: enum
+    values: [scart, hdtv, vga, rfu, svideo, composite, none]
+    default: hdtv
+  # Guest vblank rate: 60hz always (the default), eeprom (50 Hz on a
+  # PAL-I EEPROM without PAL-60, else 60), or 50hz always. Latched at
+  # launch, at every reset and at every load (docs/automation.md, PAL
+  # 50 Hz).
+  vblank_rate:
+    type: enum
+    values: ['60hz', eeprom, '50hz']
+    default: '60hz'
+  files:
+    bootrom_path: string
+    flashrom_path: string
+    eeprom_path: string
+    hdd_path: string
+    dvd_path: string
+
+perf:
+  hard_fpu:
+    type: bool
+    default: true
+  cache_shaders:
+    type: bool
+    default: true
+  # GPU boost: renderer-side fast paths that keep work the GPU can do in
+  # VRAM off the CPU. Currently the NV09F surface blit, which becomes a
+  # VRAM-to-VRAM image copy instead of a download, memmove and upload.
+  # Read once at start; Settings > General.
+  optimizations:
+    type: bool
+    default: true
+  # Async pipeline compilation: a draw whose pipeline misses the in-memory
+  # cache compiles on a worker thread and the draw is skipped until the
+  # build lands, keeping the PFIFO thread (and the flip) off the driver's
+  # 30-90 ms SPIR-V -> MSL -> Metal lowering. The cost: such a pipeline's
+  # first draws can be missing for a frame or two. Built in line instead:
+  # draws an occlusion query counts, draws while the guest isn't flipping
+  # (a load, the first frame after one), and, while no other pipeline
+  # compile runs, pipelines this process built before or the launch's
+  # prewarm rebuilt (tracked only with perf.cache_shaders on). A key is
+  # built synchronously if the worker has not answered within 200 ms.
+  # MoltenVK/KosmicKrisp only, and off under icount. Read once at start;
+  # Settings > General.
+  async_pipeline_compile:
+    type: bool
+    default: true
+
+# Endpoints for a tool that reads the running game (ui/xemu-automation.c),
+# applied only to the player's own launch: the SDL pref dir's xemu.toml,
+# with no -config_path, no XEMU_BASE_PATH, not portable mode, and no
+# -name xemu-fork-auto. XEMU_RAM_SHM and a command-line QMP monitor
+# override the keys; enabled is the Settings toggle.
+automation:
+  enabled:
+    type: bool
+    default: true
+  ram_shm: string
+  qmp: string
