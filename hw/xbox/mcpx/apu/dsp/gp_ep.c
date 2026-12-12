@@ -518,7 +518,7 @@ const MemoryRegionOps ep_ops = {
  * 2 cycles an instruction (Azurik peaks at ~5,200 a GP frame and ~10,800 an
  * EP kick, 2026-10-24).
  */
-#define DSP_FRAME_BOUND (2 * DSP_FRAME_CYCLES)
+#define DSP_FRAME_BOUND (100000)
 
 static void dsp_frame_cut(const char *core)
 {
@@ -532,6 +532,9 @@ static void dsp_frame_cut(const char *core)
 
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
+    float orig_mixbuf[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    memcpy(orig_mixbuf, mixbins, sizeof(orig_mixbuf));
+
     /* Write VP results to the GP DSP MIXBUF (bulk NEON convert; direct
      * memcpy into the engine's mixbuffer window, per-sample engine API
      * otherwise). */
@@ -571,6 +574,21 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
             dsp_frame_cut("GP");
         }
         g_dbg.gp.cycles = dsp_get_cycle_count(d->gp.dsp);
+
+        /*
+         * The GP reuses bins 2-5 as scratch.  Only FL/FR contain a valid
+         * effect output; for those two bins fold only the wet GP delta.
+         */
+        for (int b = 0; b < 2; b++) {
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                uint32_t gp_word = dsp_read_memory(
+                    d->gp.dsp, 'X',
+                    GP_DSP_MIXBUF_BASE + b * NUM_SAMPLES_PER_FRAME + i);
+                float gp_ch = (int32_t)(gp_word << 8) / 16777216.0f;
+                float gp_fx = gp_ch - orig_mixbuf[b][i];
+                mixbins[b][i] += gp_fx * 0.35f;
+            }
+        }
 
         if ((d->monitor.point == MCPX_APU_DEBUG_MON_GP) ||
             (d->monitor.point == MCPX_APU_DEBUG_MON_GP_OR_EP && !ep_enabled)) {

@@ -2243,7 +2243,11 @@ static void voice_process(MCPXAPUState *d,
         }
     }
 
-    if (v < MCPX_HW_MAX_3D_VOICES && g_config.audio.hrtf) {
+    /*
+     * The VP HRTF is a hardware routing stage for 3D voices, not a host
+     * output-mode switch.  Keep it active for every headphone/speaker layout.
+     */
+    if (v < MCPX_HW_MAX_3D_VOICES) {
         uint16_t hrtf_handle =
             voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
                            NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
@@ -2260,6 +2264,9 @@ static void voice_process(MCPXAPUState *d,
         if ((v < MCPX_HW_MAX_3D_VOICES) && (b < 4)) {
             // FIXME: Not sure if submix/voice headroom factor in for HRTF
             hr = 1 << d->vp.hrtf_headroom;
+            if (g_config.audio.use_dsp) {
+                g *= 0.65f;
+            }
         } else {
             hr = 1 << d->vp.submix_headroom[bin[b]];
         }

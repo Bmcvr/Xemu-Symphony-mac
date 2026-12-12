@@ -323,6 +323,9 @@ static void xbox_lpc_realize(PCIDevice *dev, Error **errp)
     XBOX_LPCState *d = XBOX_LPC_DEVICE(dev);
     ISABus *isa_bus;
 
+    pci_set_long(d->dev.config + XBOX_LPC_PIRQ_ROUT, 0x00031000);
+    pci_set_long(d->dev.config + XBOX_LPC_INT_IRQ_ROUT, 0x0E065491);
+
     isa_bus = isa_bus_new(DEVICE(d), get_system_memory(),
                           pci_address_space_io(dev), errp);
     if (isa_bus == NULL) {

@@ -376,6 +376,11 @@ void dsp56k_reset_cpu(dsp_core_t* dsp)
     memset(dsp->periph, 0, sizeof(dsp->periph));
     memset(dsp->stack, 0, sizeof(dsp->stack));
     memset(dsp->registers, 0, sizeof(dsp->registers));
+    memset(dsp->xram, 0, sizeof(dsp->xram));
+    memset(dsp->yram, 0, sizeof(dsp->yram));
+    for (i = 0; i < DSP_PRAM_SIZE; i++) {
+        dsp->pram[i] = 0x00cacaca;
+    }
 
     /* Registers */
     dsp->pc = 0x0000;
@@ -929,6 +934,9 @@ uint32_t dsp56k_read_memory(dsp_core_t* dsp, int space, uint32_t address)
             }
         }
     } else if (space == DSP_SPACE_Y) {
+        if (!dsp->is_gp && address >= 0x0800 && address < 0x1000) {
+            return 0;
+        }
         /* Unmapped Y reads 0 (silicon probe, upstream PR #3047) */
         return address < DSP_YRAM_SIZE ? dsp->yram[address] : 0;
     } else if (space == DSP_SPACE_P) {
@@ -950,6 +958,9 @@ uint32_t *dsp56k_memory_span(dsp_core_t *dsp, int space, uint32_t address,
     uint32_t end = address + count;
 
     if (space == DSP_SPACE_Y) {
+        if (!dsp->is_gp && address >= 0x0800 && address < 0x1000) {
+            return NULL;
+        }
         return end <= DSP_YRAM_SIZE ? &dsp->yram[address] : NULL;
     }
     if (space != DSP_SPACE_X) {
@@ -995,6 +1006,9 @@ static void write_memory_raw(dsp_core_t* dsp, int space, uint32_t address, uint3
             dsp->xram[address] = value;
         }
     } else if (space == DSP_SPACE_Y) {
+        if (!dsp->is_gp && address >= 0x0800 && address < 0x1000) {
+            return;
+        }
         /* Unmapped Y ignores writes (silicon probe, upstream PR #3047) */
         if (address < DSP_YRAM_SIZE) {
             dsp->yram[address] = value;

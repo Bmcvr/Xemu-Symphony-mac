@@ -220,6 +220,28 @@ static void dsp_dma_run(DSPDMAState *s)
             break;
         }
 
+        /*
+         * The DSP56300 Bit-14 aperture is a zero-generator/bit bucket:
+         * neither host data nor guest writes may pass through it.
+         */
+        if ((dsp_offset & 0x4000) || dsp_offset >= 0x4000) {
+            if (buffer_offset_writeback) {
+                s->mem_write(s->mem_opaque, block_space, block_addr + 4,
+                             scratch_offset);
+            }
+            continue;
+        }
+
+        if (buf_id == 0xE) {
+            const uint32_t item_align_mask = ~(item_size - 1);
+            scratch_base &= item_align_mask;
+            scratch_offset &= item_align_mask;
+            scratch_size &= item_align_mask;
+            if (scratch_size < item_size) {
+                scratch_size = item_size;
+            }
+        }
+
         size_t scratch_addr = scratch_base + scratch_offset;
         uint32_t mem_address = 0;
         int mem_space = DSP_SPACE_X;

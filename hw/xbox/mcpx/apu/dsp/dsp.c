@@ -125,12 +125,8 @@ void dsp_start_frame_impl(DSPState *dsp)
  */
 static bool dsp_want_external_jit_engine(void)
 {
-#if DSP56K_JIT_SUPPORTED
-    if (g_config.audio.dsp_jit.enabled) {
-        return false;
-    }
-#endif
-    return g_config.audio.use_dsp_jit;
+    /* The external dsp56300 JIT is not part of the Symphony C core. */
+    return false;
 }
 
 DSPState *dsp_init(void *rw_opaque, dsp_scratch_rw_func scratch_rw,
@@ -284,16 +280,9 @@ void dsp_sync_from_vm(DSPState *dsp)
 
 void dsp_set_engine(DSPState *dsp, bool use_jit)
 {
-#if DSP56K_JIT_SUPPORTED
-    /* Inline-JIT interp engine active: the UI toggle for the external
-     * JIT engine is a no-op while audio.dsp_jit.enabled is set. This
-     * precedence is AArch64-only; on the LLVM backend the external JIT
-     * stays the default and use_jit is honored as-is (see
-     * dsp_want_external_jit_engine). */
-    if (g_config.audio.dsp_jit.enabled) {
-        use_jit = false;
-    }
-#endif
+    /* External JIT backends are retired; every engine switch stays in
+     * the pure-C DSP core. */
+    use_jit = false;
 
     bool currently_jit = (dsp->ops == &jit_dsp_ops);
     if (use_jit == currently_jit) {

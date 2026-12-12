@@ -179,24 +179,13 @@ static void update_sr(AC97LinkState *s, AC97BusMasterRegs *r, uint32_t new_sr)
     int level = 0;
     uint32_t new_mask = new_sr & SR_INT_MASK;
     uint32_t old_mask = r->sr & SR_INT_MASK;
-    uint32_t masks[] = {GS_PIINT, GS_POINT, GS_MINT};
 
-    if (new_mask ^ old_mask) {
-        /** @todo is IRQ deasserted when only one of status bits is cleared? */
-        if (!new_mask) {
-            event = 1;
-            level = 0;
-        } else {
-            if ((new_mask & SR_LVBCI) && (r->cr & CR_LVBIE)) {
-                event = 1;
-                level = 1;
-            }
-            if ((new_mask & SR_BCIS) && (r->cr & CR_IOCE)) {
-                event = 1;
-                level = 1;
-            }
-        }
-    }
+    bool lvbci = (new_sr & SR_LVBCI) && (r->cr & CR_LVBIE);
+    bool bcis = (new_sr & SR_BCIS) && (r->cr & CR_IOCE);
+    bool fifoe = (new_sr & SR_FIFOE) && (r->cr & CR_FEIE);
+
+    level = lvbci || bcis || fifoe;
+    event = (level != 0) || ((new_mask ^ old_mask) && (new_mask == 0));
 
     r->sr = new_sr;
 
@@ -808,13 +797,15 @@ static void nabm_writeb(void *opaque, uint32_t addr, uint32_t val)
     case MC_LVI:
     case SO_LVI:
         r = &s->bm_regs[GET_BM(addr)];
+        r->lvi = val % 32;
         if ((r->cr & CR_RPBM) && (r->sr & SR_DCH)) {
             r->sr &= ~(SR_DCH | SR_CELV);
-            r->civ = r->piv;
-            r->piv = (r->piv + 1) % 32;
+            r->piv = (r->lvi + 1) % 32;
+            if (!r->picb) {
+                r->civ = r->lvi;
+            }
             fetch_bd(s, r);
         }
-        r->lvi = val % 32;
         dolog("LVI[%d] <- 0x%x", GET_BM(addr), val);
         break;
     case PI_CR:
