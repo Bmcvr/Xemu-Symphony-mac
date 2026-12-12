@@ -77,6 +77,7 @@ static void c_write_peripheral(dsp_core_t *core, uint32_t address,
 static void dsp_c_reset(DSPState *dsp)
 {
     dsp56k_reset_cpu(c_core(dsp));
+    c_core(dsp)->power_state = 0;
     dsp->save_cycles = 0;
     /* Translated blocks whose P words survive stay. */
     dsp56k_jit_revalidate_all(c_core(dsp));
@@ -92,6 +93,11 @@ static void dsp_c_run(DSPState *dsp, int cycles)
     dsp_core_t *core = c_core(dsp);
 
     dsp->save_cycles += cycles;
+
+    if (core->power_state) {
+        core->is_idle = true;
+        return;
+    }
 
     if (dsp->save_cycles <= 0)
         return;
@@ -228,7 +234,7 @@ static void dsp_c_sync_to_vm(DSPState *dsp)
 
     vm->pc = core->pc;
     vm->cycle_count = core->cycle_count;
-    dsp->save_power_state = 0;    /* WAIT and STOP don't park this core */
+    dsp->save_power_state = core->power_state;
     vm->instr_cycle = core->instr_cycle;
     vm->halt_requested = core->is_idle;
     vm->is_gp = core->is_gp;
@@ -266,6 +272,7 @@ static void dsp_c_sync_from_vm(DSPState *dsp)
 
     core->pc = vm->pc;
     core->cycle_count = vm->cycle_count;
+    core->power_state = dsp->save_power_state;
     core->instr_cycle = vm->instr_cycle;
     core->is_idle = vm->halt_requested;
     core->is_gp = vm->is_gp;

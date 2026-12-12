@@ -193,6 +193,9 @@ struct dsp_core_s {
 
     /* JIT state (opaque DspJitState * — see hw/xbox/mcpx/apu/dsp/interp/dsp56k_jit_arm64.c) */
     void *jit_state;
+
+    /* WAIT/STOP state survives backend syncs but is not part of VM state. */
+    uint8_t power_state;
 };
 
 /* Functions */

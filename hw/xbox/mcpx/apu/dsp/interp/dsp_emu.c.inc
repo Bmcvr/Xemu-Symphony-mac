@@ -8010,6 +8010,8 @@ static void emu_rts(dsp_core_t* dsp)
 static void emu_stop(dsp_core_t* dsp)
 {
     DPRINTF("Dsp: STOP instruction\n");
+    dsp->power_state = 1;
+    dsp->is_idle = true;
 }
 
 static void emu_sub_x(dsp_core_t* dsp, uint32_t x, uint32_t d)
@@ -8118,6 +8120,8 @@ static void emu_tcc(dsp_core_t* dsp)
 static void emu_wait(dsp_core_t* dsp)
 {
     DPRINTF("Dsp: WAIT instruction\n");
+    dsp->power_state = 1;
+    dsp->is_idle = true;
 }
 
 
