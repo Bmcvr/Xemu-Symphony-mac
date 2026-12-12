@@ -179,6 +179,7 @@ static void update_sr(AC97LinkState *s, AC97BusMasterRegs *r, uint32_t new_sr)
     int level = 0;
     uint32_t new_mask = new_sr & SR_INT_MASK;
     uint32_t old_mask = r->sr & SR_INT_MASK;
+    uint32_t masks[] = {GS_PIINT, GS_POINT, GS_MINT};
 
     bool lvbci = (new_sr & SR_LVBCI) && (r->cr & CR_LVBIE);
     bool bcis = (new_sr & SR_BCIS) && (r->cr & CR_IOCE);
