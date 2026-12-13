@@ -494,3 +494,4 @@ static const uint32_t symphony_ep_rom[SYMPHONY_EP_ROM_WORDS] = {
 #define symphony_ep_seg2 (&symphony_ep_rom[SYMPHONY_EP_SEG1_WORDS])
 
 #endif /* HW_XBOX_MCPX_APU_DSP_SYMPHONY_EP_ROM_H */
+

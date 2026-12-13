@@ -4,6 +4,7 @@
  * Copyright (c) 2012 espes
  * Copyright (c) 2018-2019 Jannik Vogel
  * Copyright (c) 2019-2025 Matt Borgerson
+ * Copyright (c) 2026 Will Bonnett
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -20,64 +21,130 @@
  */
 
 #include "hw/xbox/mcpx/apu/apu_int.h"
-#include "interp/dsp56k_jit_arm64.h"
+#include "ep_yrom.h"
+#include "hle_freeverb.h"
+#include "hle_binaural.h"
+#include "hw/xbox/mcpx/apu/apucap_c.h"
+#include "../spatial_win.h"
+
+#define EP_SUBFRAME_CYCLES 12800
+#define GP_MAX_SUBFRAME_CYCLES 100000
+#define GP_LLE_FX_GAIN 0.35f
+
+typedef struct {
+    double x1, x2, y1, y2;
+} EpLfeBiquadState;
 
 static const int16_t ep_silence[256][2] = { 0 };
+
+static HleFreeverbState s_freeverb;
+static HleBinauralState s_binaural;
+static int s_gp_handshake_subframes = 64;
+static EpLfeBiquadState s_lfe_biquads[4];
+static bool s_prev_5_1_active;
+static bool s_prev_lfe_lpf_enabled;
+static bool s_prev_use_dsp = true;
+
+static inline float clampf(float v, float min_val, float max_val)
+{
+    if (v < min_val) {
+        return min_val;
+    }
+    if (v > max_val) {
+        return max_val;
+    }
+    return v;
+}
+
+static inline double q23_to_double(uint32_t w)
+{
+    int32_t s = (int32_t)(w << 8) >> 8;
+    return (double)s * (1.0 / 8388608.0);
+}
+
+static void ep_lfe_filter_reset(void)
+{
+    memset(s_lfe_biquads, 0, sizeof(s_lfe_biquads));
+    s_prev_5_1_active = false;
+    s_prev_lfe_lpf_enabled = false;
+}
+
+static void ep_lfe_filter_subframe(float ch6[NUM_SAMPLES_PER_FRAME][6])
+{
+    double a1[4], a2[4], b0[4], b1[4], b2[4];
+    for (int s = 0; s < 4; s++) {
+        a1[s] = 2.0 * q23_to_double(ep_yrom[s * 5 + 0]);
+        a2[s] =       q23_to_double(ep_yrom[s * 5 + 1]);
+        b0[s] =       q23_to_double(ep_yrom[s * 5 + 2]);
+        b1[s] = 2.0 * q23_to_double(ep_yrom[s * 5 + 3]);
+        b2[s] =       q23_to_double(ep_yrom[s * 5 + 4]);
+    }
+
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+        double x = isfinite(ch6[i][3]) ? (double)ch6[i][3] : 0.0;
+        for (int s = 0; s < 4; s++) {
+            EpLfeBiquadState *st = &s_lfe_biquads[s];
+            double y = b0[s] * x + b1[s] * st->x1 + b2[s] * st->x2
+                       - a1[s] * st->y1 - a2[s] * st->y2;
+            if (!isfinite(y)) {
+                y = 0.0;
+            } else if (fabs(y) < 1.0e-20) {
+                y = 0.0;
+            }
+            st->x2 = st->x1;
+            st->x1 = x;
+            st->y2 = st->y1;
+            st->y1 = y;
+            x = y;
+        }
+        ch6[i][3] = clampf((float)x, -1.0f, 1.0f);
+    }
+}
+
+static inline int16_t float_to_s16(float v)
+{
+    if (v >= 1.0f) {
+        return 32767;
+    } else if (v <= -1.0f) {
+        return -32768;
+    }
+    return (int16_t)lrintf(v * 32767.0f);
+}
+
+static inline uint32_t float_to_24b_clamped(float v)
+{
+    if (isnan(v)) {
+        return 0;
+    }
+    v = clampf(v, -1.0f, 1.0f);
+    double scaled = (double)v * 8388607.0; /* 0x7FFFFF */
+    int32_t int24;
+    if (scaled >= 8388607.0) {
+        int24 = 0x7FFFFF;
+    } else if (scaled <= -8388608.0) {
+        int24 = -8388608;
+    } else {
+        int24 = (int32_t)lrint(scaled);
+    }
+    return (uint32_t)int24 & 0x00FFFFFF;
+}
+#undef float_to_24b
+#define float_to_24b(v) float_to_24b_clamped(v)
 
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
 {
     static int last_known_dsp_pref = -1;
-    static int last_known_jit_pref = -1;
 
     if (last_known_dsp_pref != (int)g_config.audio.use_dsp) {
+        d->monitor.point = MCPX_APU_DEBUG_MON_GP_OR_EP;
         if (g_config.audio.use_dsp) {
-            d->monitor.point = MCPX_APU_DEBUG_MON_GP_OR_EP;
             d->gp.realtime = true;
             d->ep.realtime = true;
         } else {
-            d->monitor.point = MCPX_APU_DEBUG_MON_VP;
             d->gp.realtime = false;
-            d->ep.realtime = false;
+            d->ep.realtime = true;
         }
         last_known_dsp_pref = g_config.audio.use_dsp;
-    }
-
-    if (last_known_jit_pref != (int)g_config.audio.use_dsp_jit) {
-        /*
-         * dsp_set_engine() frees the old backend (dsp_c_finalize does
-         * g_free(dsp->backend)) before installing the new one, but
-         * gp_read/ep_read dereference that backend lock-free from a
-         * vCPU thread. The GP/EP MMIO regions are ordinary (BQL-held)
-         * dispatch, so taking the BQL across the swap excludes any
-         * vCPU that is inside them and closes the use-after-free.
-         * d->lock must be dropped first: the lock order everywhere
-         * else is BQL -> d->lock (gp_write takes d->lock with the BQL
-         * held), and this mirrors the update_irq hand-off in
-         * mcpx_apu_frame_thread. Every mcpx_apu_wait_for_idle() caller
-         * drops the BQL before waiting, so blocking here on bql_lock()
-         * cannot deadlock against a quiesce.
-         *
-         * The first call comes from mcpx_apu_dsp_init() on the main
-         * thread, which already holds both the BQL and d->lock;
-         * dsp_init() has just selected the engine from this same
-         * setting, so only prime the cache there (dsp_set_engine would
-         * be a no-op anyway, and bql_lock() would recurse).
-         */
-        if (last_known_jit_pref >= 0 && bql_locked()) {
-            /* Deterministic mode: frames run with the BQL held already. */
-            dsp_set_engine(d->gp.dsp, g_config.audio.use_dsp_jit);
-            dsp_set_engine(d->ep.dsp, g_config.audio.use_dsp_jit);
-        } else if (last_known_jit_pref >= 0) {
-            qemu_mutex_unlock(&d->lock);
-            bql_lock();
-            qemu_mutex_lock(&d->lock);
-            dsp_set_engine(d->gp.dsp, g_config.audio.use_dsp_jit);
-            dsp_set_engine(d->ep.dsp, g_config.audio.use_dsp_jit);
-            qemu_mutex_unlock(&d->lock);
-            bql_unlock();
-            qemu_mutex_lock(&d->lock);
-        }
-        last_known_jit_pref = g_config.audio.use_dsp_jit;
     }
 }
 
@@ -90,9 +157,29 @@ static void scatter_gather_rw(MCPXAPUState *d, hwaddr sge_base,
     unsigned int bytes_to_copy = TARGET_PAGE_SIZE - offset_in_page;
 
     while (len > 0) {
-        uint32_t prd_address = page_entry <= max_sge ?
-            ram_ldl(d, sge_base + page_entry * 8) : 0;
-        // uint32_t prd_control = ram_ldl(d, sge_base + page_entry * 8 + 4);
+        if (page_entry > max_sge) {
+            /*
+             * Out-of-range scatter-gather entry. Seen after restoring a
+             * snapshot into a mismatched machine (e.g. a different BIOS).
+             * Don't abort the emulator: reads see zeros, writes are dropped.
+             */
+            static int warned;
+            if (warned++ < 4) {
+                fprintf(stderr,
+                        "mcpx-apu: scatter-gather entry %u beyond max %u "
+                        "(addr 0x%x, %zu bytes), ignoring\n",
+                        page_entry, max_sge, addr, len);
+            }
+            if (!dir) {
+                memset(ptr, 0, len);
+            }
+            return;
+        }
+
+        uint32_t prd_address = ldl_le_phys(&address_space_memory,
+                                           sge_base + page_entry * 8 + 0);
+        // uint32_t prd_control = ldl_le_phys(&address_space_memory,
+        //                                     sge_base + page_entry * 8 + 4);
 
         hwaddr paddr = prd_address + offset_in_page;
 
@@ -100,16 +187,12 @@ static void scatter_gather_rw(MCPXAPUState *d, hwaddr sge_base,
             bytes_to_copy = len;
         }
 
-        if (page_entry > max_sge ||
-            paddr + bytes_to_copy > memory_region_size(d->ram)) {
-            /* Past the guest's SGE table or past RAM: reads give silence,
-             * writes are dropped */
-            static bool warned;
-            if (!qatomic_xchg(&warned, true)) {
-                fprintf(stderr, "mcpx apu: DSP DMA page %u (max %u) at 0x%"
-                        HWADDR_PRIx " outside RAM or the SGE table; dropped "
-                        "(reported once per run)\n", page_entry, max_sge,
-                        paddr);
+        if (paddr + bytes_to_copy >= memory_region_size(d->ram)) {
+            static int warned_ram;
+            if (warned_ram++ < 4) {
+                fprintf(stderr,
+                        "mcpx-apu: scatter-gather address 0x%" HWADDR_PRIx
+                        " outside RAM, ignoring\n", paddr);
             }
             if (!dir) {
                 memset(ptr, 0, len);
@@ -157,6 +240,14 @@ static uint32_t circular_scatter_gather_rw(MCPXAPUState *d, hwaddr sge_base,
                                            uint32_t base, uint32_t end,
                                            uint32_t cur, size_t len, bool dir)
 {
+    if (sge_base == 0) {
+        cur += len;
+        if (cur >= end) {
+            cur = base + ((cur - base) % (end - base));
+        }
+        return cur;
+    }
+
     while (len > 0) {
         unsigned int bytes_to_copy = end - cur;
 
@@ -168,7 +259,10 @@ static uint32_t circular_scatter_gather_rw(MCPXAPUState *d, hwaddr sge_base,
                 "length 0x%x / 0x%lx bytes\n",
                 dir ? "write" : "read", base, end, cur, bytes_to_copy, len);
 
-        assert((cur >= base) && ((cur + bytes_to_copy) <= end));
+        if (cur < base || cur >= end || (cur + bytes_to_copy) > end) {
+            cur = base;
+            break;
+        }
         scatter_gather_rw(d, sge_base, max_sge, ptr, cur, bytes_to_copy, dir);
 
         ptr += bytes_to_copy;
@@ -177,7 +271,6 @@ static uint32_t circular_scatter_gather_rw(MCPXAPUState *d, hwaddr sge_base,
         /* After the first iteration we might have to wrap */
         cur += bytes_to_copy;
         if (cur >= end) {
-            assert(cur == end);
             cur = base;
         }
     }
@@ -214,20 +307,11 @@ static void gp_fifo_rw(void *opaque, uint8_t *ptr, unsigned int index,
     //     dir ? "writing to" : "reading from", index,
     //     base, end, cur, len);
 
-    /*
-     * The hardware hangs if current >= end, but forces current >= base.
-     * Wrap as the EP FIFOs do instead of aborting; an empty range moves
-     * nothing (reads give silence).
-     */
     if (end <= base) {
-        if (!dir) {
-            memset(ptr, 0, len);
-        }
-        SET_MASK(d->regs[cur_reg], NV_PAPU_GPOFCUR0_VALUE, base);
         return;
     }
     if (cur >= end) {
-        cur = cur % (end - base);
+        cur = base + ((cur - base) % (end - base));
     }
     if (cur < base) {
         cur = base;
@@ -246,9 +330,10 @@ static bool ep_sink_samples(MCPXAPUState *d, uint8_t *ptr, size_t len)
         return false;
     } else if ((d->monitor.point == MCPX_APU_DEBUG_MON_EP) ||
         (d->monitor.point == MCPX_APU_DEBUG_MON_GP_OR_EP)) {
-        /* The monitor shows one EP frame: copy at most that */
-        memcpy(d->monitor.frame_buf, ptr,
-               MIN(len, sizeof(d->monitor.frame_buf)));
+        assert(len == sizeof(d->monitor.frame_buf));
+        if (d->is_5_1_active) {
+            memcpy(d->monitor.frame_buf, ptr, len);
+        }
     }
 
     return true;
@@ -263,21 +348,29 @@ static void ep_fifo_rw(void *opaque, uint8_t *ptr, unsigned int index,
     hwaddr cur_reg;
     if (dir) {
         assert(index < EP_OUTPUT_FIFO_COUNT);
-        base = GET_MASK(d->regs[NV_PAPU_EPOFBASE0 + 0x10 * index],
+        base = GET_MASK(d->regs[NV_PAPU_EPOFBASE0 + 0x10 * index] |
+                        d->ep.regs[NV_PAPU_EPOFBASE0 + 0x10 * index],
                         NV_PAPU_GPOFBASE0_VALUE);
-        end = GET_MASK(d->regs[NV_PAPU_EPOFEND0 + 0x10 * index],
+        end = GET_MASK(d->regs[NV_PAPU_EPOFEND0 + 0x10 * index] |
+                       d->ep.regs[NV_PAPU_EPOFEND0 + 0x10 * index],
                        NV_PAPU_GPOFEND0_VALUE);
         cur_reg = NV_PAPU_EPOFCUR0 + 0x10 * index;
     } else {
         assert(index < EP_INPUT_FIFO_COUNT);
-        base = GET_MASK(d->regs[NV_PAPU_EPIFBASE0 + 0x10 * index],
+        base = GET_MASK(d->regs[NV_PAPU_EPIFBASE0 + 0x10 * index] |
+                        d->ep.regs[NV_PAPU_EPIFBASE0 + 0x10 * index],
                         NV_PAPU_GPOFBASE0_VALUE);
-        end = GET_MASK(d->regs[NV_PAPU_EPIFEND0 + 0x10 * index],
+        end = GET_MASK(d->regs[NV_PAPU_EPIFEND0 + 0x10 * index] |
+                       d->ep.regs[NV_PAPU_EPIFEND0 + 0x10 * index],
                        NV_PAPU_GPOFEND0_VALUE);
         cur_reg = NV_PAPU_EPIFCUR0 + 0x10 * index;
     }
 
-    uint32_t cur = GET_MASK(d->regs[cur_reg], NV_PAPU_GPOFCUR0_VALUE);
+    if (end <= base) {
+        return;
+    }
+
+    uint32_t cur = GET_MASK(d->regs[cur_reg] | d->ep.regs[cur_reg], NV_PAPU_GPOFCUR0_VALUE);
 
     // fprintf(stderr, "EP %s fifo #%d, base = %x, end = %x, cur = %x, len = %x\n",
     //     dir ? "writing to" : "reading from", index,
@@ -286,31 +379,29 @@ static void ep_fifo_rw(void *opaque, uint8_t *ptr, unsigned int index,
     if (dir && index == 0) {
         bool did_sink = ep_sink_samples(d, ptr, len);
         if (did_sink) {
-            if (len > sizeof(ep_silence)) {
-                len = sizeof(ep_silence);
-            }
+            /* Since we are sinking, push silence out */
+            assert(len <= sizeof(ep_silence));
             ptr = (uint8_t*)ep_silence;
         }
     }
 
-    if (end <= base) {
-        cur = base;
-        SET_MASK(d->regs[cur_reg], NV_PAPU_GPOFCUR0_VALUE, cur);
-        return;
-    }
-
+    /* Circular modulo boundary wrapping relative to base */
     if (cur >= end) {
-        cur = cur % (end - base);
+        cur = base + ((cur - base) % (end - base));
     }
     if (cur < base) {
         cur = base;
     }
 
+    hwaddr sge_base = d->regs[NV_PAPU_EPFADDR] | d->ep.regs[NV_PAPU_EPFADDR];
+    unsigned int max_sge = d->regs[NV_PAPU_EPFMAXSGE] | d->ep.regs[NV_PAPU_EPFMAXSGE];
+
     cur = circular_scatter_gather_rw(d,
-        d->regs[NV_PAPU_EPFADDR], d->regs[NV_PAPU_EPFMAXSGE],
+        sge_base, max_sge,
         ptr, base, end, cur, len, dir);
 
     SET_MASK(d->regs[cur_reg], NV_PAPU_GPOFCUR0_VALUE, cur);
+    SET_MASK(d->ep.regs[cur_reg], NV_PAPU_GPOFCUR0_VALUE, cur);
 }
 
 static void proc_rst_write(DSPState *dsp, uint32_t oldval, uint32_t val)
@@ -324,20 +415,7 @@ static void proc_rst_write(DSPState *dsp, uint32_t oldval, uint32_t val)
     }
 }
 
-/*
- * Global Processor - programmable DSP
- *
- * Reads are intentionally lock-free: taking d->lock here would contend
- * with the APU frame thread during voice processing, causing audio
- * dropouts in dense scenes. Note what that does and does not buy: the
- * BQL held during this dispatch orders us against other vCPU MMIO, but
- * NOT against the APU frame thread, which runs the DSP under d->lock
- * only. A read may therefore observe DSP X/Y/P memory mid-frame
- * (stale, and torn across words) - accepted, because the guest polls
- * these for progress and tolerates it. What is not tolerable is the
- * backend pointer being freed underneath us, so the engine swap in
- * mcpx_apu_update_dsp_preference() takes the BQL.
- */
+/* Global Processor - programmable DSP */
 static uint64_t gp_read(void *opaque, hwaddr addr, unsigned int size)
 {
     MCPXAPUState *d = opaque;
@@ -345,33 +423,40 @@ static uint64_t gp_read(void *opaque, hwaddr addr, unsigned int size)
     assert(size == 4);
     assert(addr % 4 == 0);
 
+    if (!g_config.audio.use_dsp && s_gp_handshake_subframes < 8) {
+        s_gp_handshake_subframes = 8;
+    }
+
     uint64_t r = 0;
     switch (addr) {
     case NV_PAPU_GPXMEM ... NV_PAPU_GPXMEM + 0x1000 * 4 - 1: {
         uint32_t xaddr = (addr - NV_PAPU_GPXMEM) / 4;
         r = dsp_read_memory(d->gp.dsp, 'X', xaddr);
+        // fprintf(stderr, "read GP NV_PAPU_GPXMEM [%x] -> %x\n", xaddr, r);
         break;
     }
     case NV_PAPU_GPMIXBUF ... NV_PAPU_GPMIXBUF + 0x400 * 4 - 1: {
         uint32_t xaddr = (addr - NV_PAPU_GPMIXBUF) / 4;
         r = dsp_read_memory(d->gp.dsp, 'X', GP_DSP_MIXBUF_BASE + xaddr);
+        // fprintf(stderr, "read GP NV_PAPU_GPMIXBUF [%x] -> %x\n", xaddr, r);
         break;
     }
     case NV_PAPU_GPYMEM ... NV_PAPU_GPYMEM + 0x800 * 4 - 1: {
         uint32_t yaddr = (addr - NV_PAPU_GPYMEM) / 4;
         r = dsp_read_memory(d->gp.dsp, 'Y', yaddr);
+        // fprintf(stderr, "read GP NV_PAPU_GPYMEM [%x] -> %x\n", yaddr, r);
         break;
     }
     case NV_PAPU_GPPMEM ... NV_PAPU_GPPMEM + 0x1000 * 4 - 1: {
         uint32_t paddr = (addr - NV_PAPU_GPPMEM) / 4;
         r = dsp_read_memory(d->gp.dsp, 'P', paddr);
+        // fprintf(stderr, "read GP NV_PAPU_GPPMEM [%x] -> %x\n", paddr, r);
         break;
     }
     default:
         r = d->gp.regs[addr];
         break;
     }
-
     DPRINTF("mcpx apu GP: read [0x%" HWADDR_PRIx "] -> 0x%lx\n", addr, r);
 
     return r;
@@ -387,6 +472,12 @@ static void gp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     assert(addr % 4 == 0);
 
     DPRINTF("mcpx apu GP: [0x%" HWADDR_PRIx "] = 0x%lx\n", addr, val);
+
+    if (addr != NV_PAPU_GPRST) {
+        if (!g_config.audio.use_dsp && s_gp_handshake_subframes < 8) {
+            s_gp_handshake_subframes = 8;
+        }
+    }
 
     switch (addr) {
     case NV_PAPU_GPXMEM ... NV_PAPU_GPXMEM + 0x1000 * 4 - 1: {
@@ -414,6 +505,9 @@ static void gp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
         break;
     }
     case NV_PAPU_GPRST:
+        if ((val & NV_PAPU_GPRST_GPRST) && (val & NV_PAPU_GPRST_GPDSPRST)) {
+            s_gp_handshake_subframes = 64;
+        }
         proc_rst_write(d->gp.dsp, d->gp.regs[NV_PAPU_GPRST], val);
         d->gp.regs[NV_PAPU_GPRST] = val;
         break;
@@ -430,7 +524,7 @@ const MemoryRegionOps gp_ops = {
     .write = gp_write,
 };
 
-/* Encode Processor - encoding DSP (lock-free reads, see gp_read comment) */
+/* Encode Processor - encoding DSP */
 static uint64_t ep_read(void *opaque, hwaddr addr, unsigned int size)
 {
     MCPXAPUState *d = opaque;
@@ -443,23 +537,25 @@ static uint64_t ep_read(void *opaque, hwaddr addr, unsigned int size)
     case NV_PAPU_EPXMEM ... NV_PAPU_EPXMEM + 0xC00 * 4 - 1: {
         uint32_t xaddr = (addr - NV_PAPU_EPXMEM) / 4;
         r = dsp_read_memory(d->ep.dsp, 'X', xaddr);
+        // fprintf(stderr, "read EP  NV_PAPU_EPXMEM [%x] -> %x\n", xaddr, r);
         break;
     }
     case NV_PAPU_EPYMEM ... NV_PAPU_EPYMEM + 0x100 * 4 - 1: {
         uint32_t yaddr = (addr - NV_PAPU_EPYMEM) / 4;
         r = dsp_read_memory(d->ep.dsp, 'Y', yaddr);
+        // fprintf(stderr, "read EP  NV_PAPU_EPYMEM [%x] -> %x\n", yaddr, r);
         break;
     }
     case NV_PAPU_EPPMEM ... NV_PAPU_EPPMEM + 0x1000 * 4 - 1: {
         uint32_t paddr = (addr - NV_PAPU_EPPMEM) / 4;
         r = dsp_read_memory(d->ep.dsp, 'P', paddr);
+        // fprintf(stderr, "read EP  NV_PAPU_EPPMEM [%x] -> %x\n", paddr, r);
         break;
     }
     default:
         r = d->ep.regs[addr];
         break;
     }
-
     DPRINTF("mcpx apu EP: read [0x%" HWADDR_PRIx "] -> 0x%lx\n", addr, r);
 
     return r;
@@ -498,6 +594,9 @@ static void ep_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     case NV_PAPU_EPRST:
         proc_rst_write(d->ep.dsp, d->ep.regs[NV_PAPU_EPRST], val);
         d->ep.regs[NV_PAPU_EPRST] = val;
+        if (!(val & NV_PAPU_GPRST_GPRST) || !(val & NV_PAPU_GPRST_GPDSPRST)) {
+            ep_lfe_filter_reset();
+        }
         d->ep_frame_div = 0; /* FIXME: Still unsure about frame sync */
         break;
     default:
@@ -513,49 +612,25 @@ const MemoryRegionOps ep_ops = {
     .write = ep_write,
 };
 
-/*
- * A frame's cycle bound: twice silicon's, as the fork's engine counts about
- * 2 cycles an instruction (Azurik peaks at ~5,200 a GP frame and ~10,800 an
- * EP kick, 2026-10-24).
- */
-#define DSP_FRAME_BOUND (100000)
-
-static void dsp_frame_cut(const char *core)
-{
-    static bool warned;
-    if (!qatomic_xchg(&warned, true)) {
-        fprintf(stderr, "mcpx apu: the %s ran a frame to its cycle bound "
-                "without signalling frame-complete; it resumes next frame "
-                "(reported once per run)\n", core);
-    }
-}
-
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
-    float orig_mixbuf[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
-    memcpy(orig_mixbuf, mixbins, sizeof(orig_mixbuf));
+    bool lle_dsp = g_config.audio.use_dsp;
+    int endpoint_mode = g_config.audio.endpoint_mode;
+    bool is_speakers = (endpoint_mode == 0);
+    bool is_headphones = (endpoint_mode == 1);
+    bool is_passthrough_51 = (endpoint_mode == 2);
+    bool run_gp_handshake = (!lle_dsp && (s_gp_handshake_subframes > 0 || (d->ep_frame_div & 31) == 0));
 
-    /* Write VP results to the GP DSP MIXBUF (bulk NEON convert; direct
-     * memcpy into the engine's mixbuffer window, per-sample engine API
-     * otherwise). */
-    {
-        uint32_t converted[NUM_MIXBINS * NUM_SAMPLES_PER_FRAME];
-        for (int i = 0; i < NUM_MIXBINS; i++) {
-            float_to_24b_bulk(mixbins[i],
-                              &converted[i * NUM_SAMPLES_PER_FRAME],
-                              NUM_SAMPLES_PER_FRAME);
-        }
-        if (!dsp_write_mixbuffer_bulk(d->gp.dsp, converted,
-                                      NUM_MIXBINS * NUM_SAMPLES_PER_FRAME)) {
-            for (int mixbin = 0; mixbin < NUM_MIXBINS; mixbin++) {
-                uint32_t base =
-                    GP_DSP_MIXBUF_BASE + mixbin * NUM_SAMPLES_PER_FRAME;
-                for (int sample = 0; sample < NUM_SAMPLES_PER_FRAME;
-                     sample++) {
-                    dsp_write_memory(
-                        d->gp.dsp, 'X', base + sample,
-                        converted[mixbin * NUM_SAMPLES_PER_FRAME + sample]);
-                }
+    uint32_t orig_mixbuf[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME] = { 0 };
+
+    /* Write VP results to the GP DSP MIXBUF if GP DSP will execute this frame */
+    if (lle_dsp || run_gp_handshake) {
+        for (int mixbin = 0; mixbin < NUM_MIXBINS; mixbin++) {
+            uint32_t base = GP_DSP_MIXBUF_BASE + mixbin * NUM_SAMPLES_PER_FRAME;
+            for (int sample = 0; sample < NUM_SAMPLES_PER_FRAME; sample++) {
+                uint32_t w = float_to_24b(mixbins[mixbin][sample]);
+                orig_mixbuf[mixbin][sample] = w;
+                dsp_write_memory(d->gp.dsp, 'X', base + sample, w);
             }
         }
     }
@@ -563,72 +638,262 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
     bool ep_enabled = (d->ep.regs[NV_PAPU_EPRST] & NV_PAPU_GPRST_GPRST) &&
                       (d->ep.regs[NV_PAPU_EPRST] & NV_PAPU_GPRST_GPDSPRST);
 
-    /* Run GP */
-    if ((d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPRST) &&
-        (d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPDSPRST)) {
-        dsp_start_frame(d->gp.dsp);
-        dsp_set_halt_requested(d->gp.dsp, false);
-        dsp_set_cycle_count(d->gp.dsp, 0);
-        if (!dsp_run_frame(d->gp.dsp, DSP_FRAME_BOUND, d->gp.realtime) &&
-            d->gp.realtime) {
-            dsp_frame_cut("GP");
-        }
-        g_dbg.gp.cycles = dsp_get_cycle_count(d->gp.dsp);
+    float wet_fl[NUM_SAMPLES_PER_FRAME] = { 0 };
+    float wet_fr[NUM_SAMPLES_PER_FRAME] = { 0 };
+    float wet_rl[NUM_SAMPLES_PER_FRAME] = { 0 };
+    float wet_rr[NUM_SAMPLES_PER_FRAME] = { 0 };
 
-        /*
-         * The GP reuses bins 2-5 as scratch.  Only FL/FR contain a valid
-         * effect output; for those two bins fold only the wet GP delta.
-         */
-        for (int b = 0; b < 2; b++) {
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-                uint32_t gp_word = dsp_read_memory(
-                    d->gp.dsp, 'X',
-                    GP_DSP_MIXBUF_BASE + b * NUM_SAMPLES_PER_FRAME + i);
-                float gp_ch = (int32_t)(gp_word << 8) / 16777216.0f;
-                float gp_fx = gp_ch - orig_mixbuf[b][i];
-                mixbins[b][i] += gp_fx * 0.35f;
+    bool gp_ran = false;
+
+    /* Step A — GP DSP vs. HLE Freeverb Execution */
+    if (lle_dsp) {
+        if ((d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPRST) &&
+            (d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPDSPRST)) {
+            dsp_start_frame(d->gp.dsp);
+            dsp_set_halt_requested(d->gp.dsp, false);
+            dsp_set_cycle_count(d->gp.dsp, 0);
+            while (!dsp_get_halt_requested(d->gp.dsp) && d->gp.realtime &&
+                   dsp_get_cycle_count(d->gp.dsp) < GP_MAX_SUBFRAME_CYCLES) {
+                dsp_run(d->gp.dsp, 1000);
             }
+            g_dbg.gp.cycles = dsp_get_cycle_count(d->gp.dsp);
+            gp_ran = true;
+        }
+    } else {
+        if (run_gp_handshake &&
+            (d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPRST) &&
+            (d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPDSPRST)) {
+            if (s_gp_handshake_subframes > 0) {
+                s_gp_handshake_subframes--;
+            }
+            dsp_start_frame(d->gp.dsp);
+            dsp_set_halt_requested(d->gp.dsp, false);
+            dsp_set_cycle_count(d->gp.dsp, 0);
+            while (!dsp_get_halt_requested(d->gp.dsp) &&
+                   dsp_get_cycle_count(d->gp.dsp) < GP_MAX_SUBFRAME_CYCLES) {
+                dsp_run(d->gp.dsp, 1000);
+            }
+            g_dbg.gp.cycles = dsp_get_cycle_count(d->gp.dsp);
         }
 
-        if ((d->monitor.point == MCPX_APU_DEBUG_MON_GP) ||
-            (d->monitor.point == MCPX_APU_DEBUG_MON_GP_OR_EP && !ep_enabled)) {
-            int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-                uint32_t l = dsp_read_memory(d->gp.dsp, 'X', 0x1400 + i);
-                d->monitor.frame_buf[off + i][0] = l >> 8;
-                uint32_t r =
-                    dsp_read_memory(d->gp.dsp, 'X', 0x1400 + 1 * 0x20 + i);
-                d->monitor.frame_buf[off + i][1] = r >> 8;
+        /* Skip dsp_run(d->gp.dsp) in steady-state: zero GP CPU overhead */
+        if (s_prev_use_dsp && s_freeverb.initialized) {
+            hle_freeverb_reset(&s_freeverb);
+        }
+        const bool auto_reverb = g_config.audio.freeverb_auto;
+        if (!auto_reverb) {
+            hle_freeverb_set_params(&s_freeverb, g_config.audio.freeverb_roomsize,
+                                    g_config.audio.freeverb_damp,
+                                    g_config.audio.freeverb_wet, 1.0f);
+        }
+        hle_freeverb_process_subframe(&s_freeverb, mixbins, d->vp.hrtf_submix,
+                                      auto_reverb, wet_fl, wet_fr,
+                                      wet_rl, wet_rr);
+    }
+    s_prev_use_dsp = lle_dsp;
+
+    bool gp_modified_bin[NUM_MIXBINS] = { false };
+    bool gp_has_audio[6] = { false };
+    float gp_ch[6][NUM_SAMPLES_PER_FRAME] = { 0 };
+
+    if (lle_dsp && gp_ran) {
+        for (int m = 0; m < NUM_MIXBINS; m++) {
+            uint32_t base = GP_DSP_MIXBUF_BASE + m * NUM_SAMPLES_PER_FRAME;
+            for (int s = 0; s < NUM_SAMPLES_PER_FRAME; s++) {
+                uint32_t cur_val = dsp_read_memory(d->gp.dsp, 'X', base + s);
+                if (cur_val != orig_mixbuf[m][s]) {
+                    gp_modified_bin[m] = true;
+                }
+                if (m < 6) {
+                    float f = int24_to_float(cur_val);
+                    gp_ch[m][s] = f;
+                    if (fabsf(f) > 1e-6f) {
+                        gp_has_audio[m] = true;
+                    }
+                }
             }
         }
     }
 
-    /* Run EP */
-    if ((d->ep.regs[NV_PAPU_EPRST] & NV_PAPU_GPRST_GPRST) &&
-        (d->ep.regs[NV_PAPU_EPRST] & NV_PAPU_GPRST_GPDSPRST)) {
-        if (d->ep_frame_div % 8 == 0) {
+    /* Step B — Assemble the 6-Channel Internal Frame ch6[32][6] (FL, FR, FC, LFE, RL, RR) */
+    float ch6[NUM_SAMPLES_PER_FRAME][6];
+    if (lle_dsp && gp_ran) {
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            for (int b = 0; b < 6; b++) {
+                if (b < 2 && gp_modified_bin[b] && gp_has_audio[b]) {
+                    float dry_ref = int24_to_float(orig_mixbuf[b][i]);
+                    float gp_fx = clampf(gp_ch[b][i] - dry_ref, -1.0f, 1.0f);
+                    ch6[i][b] = mixbins[b][i] + GP_LLE_FX_GAIN * gp_fx;
+                } else {
+                    ch6[i][b] = mixbins[b][i];
+                }
+            }
+        }
+    } else if (lle_dsp && !gp_ran) {
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            for (int b = 0; b < 6; b++) {
+                ch6[i][b] = mixbins[b][i];
+            }
+        }
+    } else {
+        /* HLE Mode */
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            ch6[i][0] = mixbins[0][i] + wet_fl[i];
+            ch6[i][1] = mixbins[1][i] + wet_fr[i];
+            ch6[i][2] = mixbins[2][i];
+            ch6[i][3] = mixbins[3][i];
+            ch6[i][4] = mixbins[4][i] + wet_rl[i];
+            ch6[i][5] = mixbins[5][i] + wet_rr[i];
+        }
+    }
+
+    /* Unify 3D HRTF Submix Accumulation across both LLE and HLE modes */
+    static const int corner_to_ch6[4] = { 0, 4, 1, 5 }; /* 0=FL, 1=RL, 2=FR, 3=RR */
+    float front_submix_gain = (lle_dsp && gp_ran) ? (1.0f - GP_LLE_FX_GAIN) : 1.0f;
+    for (int k = 0; k < 4; k++) {
+        uint8_t sb = d->vp.hrtf_submix[k] & 0x1F;
+        if (sb >= 6 && sb < 31) {
+            /* If rear channels share the same submix bin as front channels,
+             * skip rear accumulation to avoid double-summing into the same stereo stage */
+            if ((k == 1 && sb == (d->vp.hrtf_submix[0] & 0x1F)) ||
+                (k == 3 && sb == (d->vp.hrtf_submix[2] & 0x1F))) {
+                continue;
+            }
+            int ch = corner_to_ch6[k];
+            float submix_gain = (ch < 2) ? front_submix_gain : 1.0f;
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                ch6[i][ch] += submix_gain * mixbins[sb][i];
+            }
+        }
+    }
+
+    bool lfe_lpf_enabled = false;
+    if (d->is_5_1_active) {
+        if (d->ep.dsp && ep_enabled &&
+            dsp_read_memory(d->ep.dsp, 'X', 0x0BC0) == 0x18) {
+            lfe_lpf_enabled = (dsp_read_memory(d->ep.dsp, 'X', 0x0BCA) & 1) != 0;
+        } else {
+            lfe_lpf_enabled = true;
+        }
+    }
+
+    if ((d->is_5_1_active && !s_prev_5_1_active) ||
+        (lfe_lpf_enabled && !s_prev_lfe_lpf_enabled)) {
+        memset(s_lfe_biquads, 0, sizeof(s_lfe_biquads));
+    }
+    s_prev_5_1_active = d->is_5_1_active;
+    s_prev_lfe_lpf_enabled = lfe_lpf_enabled;
+
+    if (lfe_lpf_enabled) {
+        ep_lfe_filter_subframe(ch6);
+    }
+
+    static bool s_apucap_src_configured;
+    if (!s_apucap_src_configured) {
+        xemu_apucap_configure_source(48000, 6, "wave_6ch");
+        s_apucap_src_configured = true;
+    }
+    if (xemu_apucap_active()) {
+        xemu_apucap_push_source_f32(&ch6[0][0], NUM_SAMPLES_PER_FRAME);
+    }
+
+    int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
+
+    bool spatial_live = xemu_spatial_is_active();
+
+    /* Step C — Route to Output Buffer (surround_buf / surround_f32 vs. frame_buf) Based on (d->is_5_1_active, endpoint_mode, spatial_live) */
+    if (d->is_5_1_active && !g_config.audio.dolby_surround_ltrt &&
+        (is_passthrough_51 || spatial_live)) {
+        /* Discrete 6-channel output (5.1 Passthrough or Windows Spatial Audio) */
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            for (int c = 0; c < 6; c++) {
+                float s = clampf(ch6[i][c], -1.0f, 1.0f);
+                d->monitor.surround_f32[off + i][c] = s;
+                d->monitor.surround_buf[off + i][c] = float_to_s16(s);
+            }
+        }
+    } else if (d->is_5_1_active && g_config.audio.dolby_surround_ltrt) {
+        /* Dolby Pro Logic II Lt/Rt (standalone override) */
+        hle_prologic_ltrt_downmix_subframe(&s_binaural, ch6, &d->monitor.frame_buf[off]);
+    } else if (d->is_5_1_active && is_headphones) {
+        /* Headphones + 5.1 EEPROM -> Binaural HRTF */
+        hle_binaural_downmix_subframe(&s_binaural, ch6, &d->monitor.frame_buf[off]);
+    } else if (d->is_5_1_active && is_speakers) {
+        /* Speakers + 5.1 EEPROM -> ITU-R BS.775 Stereo Fold-Down */
+        hle_bs775_stereo_downmix_subframe(ch6, &d->monitor.frame_buf[off]);
+    } else {
+        /* Stereo EEPROM (!d->is_5_1_active) */
+        if (lle_dsp) {
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                float l = ch6[i][0] + 0.7071f * ch6[i][2] + 0.7071f * ch6[i][4];
+                float r = ch6[i][1] + 0.7071f * ch6[i][2] + 0.7071f * ch6[i][5];
+                d->monitor.frame_buf[off + i][0] = float_to_s16(clampf(l, -1.0f, 1.0f));
+                d->monitor.frame_buf[off + i][1] = float_to_s16(clampf(r, -1.0f, 1.0f));
+            }
+        } else {
+            hle_stereo_pure_downmix_subframe(ch6, &d->monitor.frame_buf[off]);
+        }
+    }
+
+    /* Step D: EP Execution (d->ep.dsp) */
+    if (d->is_5_1_active && ep_enabled) {
+        if (lle_dsp && g_config.audio.dolby_digital_ac3) {
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                int sample_idx = (off + i) * 2;
+                /* Pair 0 (FL / FR): offset 0x0000 */
+                dsp_write_memory(d->ep.dsp, 'X', 0x4000 + 0 * 0x0200 + sample_idx,
+                                 float_to_24b(mixbins[0][i]));
+                dsp_write_memory(d->ep.dsp, 'X', 0x4000 + 0 * 0x0200 + sample_idx + 1,
+                                 float_to_24b(mixbins[1][i]));
+                /* Pair 1 (FC / LFE): offset 0x0200 */
+                dsp_write_memory(d->ep.dsp, 'X', 0x4000 + 1 * 0x0200 + sample_idx,
+                                 float_to_24b(mixbins[2][i]));
+                dsp_write_memory(d->ep.dsp, 'X', 0x4000 + 1 * 0x0200 + sample_idx + 1,
+                                 float_to_24b(mixbins[3][i]));
+                /* Pair 2 (RL / RR): offset 0x0400 */
+                dsp_write_memory(d->ep.dsp, 'X', 0x4000 + 2 * 0x0200 + sample_idx,
+                                 float_to_24b(mixbins[4][i]));
+                dsp_write_memory(d->ep.dsp, 'X', 0x4000 + 2 * 0x0200 + sample_idx + 1,
+                                 float_to_24b(mixbins[5][i]));
+            }
+        }
+
+        uint32_t reset_vec =
+            dsp_read_memory(d->ep.dsp, 'P', 0x0000) & 0x00ffffff;
+        if (reset_vec != 0 && reset_vec != 0x00cacaca) {
+            static bool detected = false;
+            if (!detected) {
+                fprintf(stderr,
+                        "[EP LITMUS] Guest DMA Detected! Reset vector P:0x0000 = 0x%06X (PC: 0x%06X)\n",
+                        reset_vec, dsp_get_pc(d->ep.dsp));
+                detected = true;
+            }
+
             dsp_start_frame(d->ep.dsp);
-            dsp_set_halt_requested(d->ep.dsp, false);
+            d->ep.dsp->hsr |= DSP_HSR_HRDF;
+            int cycle_budget = EP_SUBFRAME_CYCLES;
             dsp_set_cycle_count(d->ep.dsp, 0);
-            /* The EP runs one frame in 8: 8 frames' worth */
-            if (!dsp_run_frame(d->ep.dsp, 8 * DSP_FRAME_BOUND,
-                               d->ep.realtime) &&
-                d->ep.realtime) {
-                dsp_frame_cut("EP");
+            dsp_set_halt_requested(d->ep.dsp, false);
+
+            while (cycle_budget > 0 && !dsp_get_halt_requested(d->ep.dsp)) {
+                int step_chunk = (cycle_budget > 1000) ? 1000 : cycle_budget;
+                dsp_run(d->ep.dsp, step_chunk);
+                cycle_budget -= step_chunk;
             }
             g_dbg.ep.cycles = dsp_get_cycle_count(d->ep.dsp);
         }
     }
 }
 
+void mcpx_apu_dsp_reset(MCPXAPUState *d)
+{
+    (void)d;
+    ep_lfe_filter_reset();
+}
+
 void mcpx_apu_dsp_init(MCPXAPUState *d)
 {
-    /* Propagate the `audio.dsp_jit.enabled` toggle into the inline
-     * JIT's config BEFORE the first dsp_init: the interpreter engine
-     * consults it when deciding whether to allocate the JIT code
-     * buffer for each core (see interp/dsp56k_jit_arm64.c). */
-    dsp56k_jit_set_enabled_from_config(g_config.audio.dsp_jit.enabled);
-
+    mcpx_apu_dsp_reset(d);
     d->gp.dsp = dsp_init(d, gp_scratch_rw, gp_fifo_rw, true);
     dsp_set_halt_requested(d->gp.dsp, false);
     dsp_set_cycle_count(d->gp.dsp, 0);
@@ -636,6 +901,9 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
     d->ep.dsp = dsp_init(d, ep_scratch_rw, ep_fifo_rw, false);
     dsp_set_halt_requested(d->ep.dsp, false);
     dsp_set_cycle_count(d->ep.dsp, 0);
+    dsp_bootstrap(d->ep.dsp);
+
+    s_gp_handshake_subframes = 64;
 
     /* Until DSP is more performant, a switch to decide whether or not we should
      * use the full audio pipeline or not.

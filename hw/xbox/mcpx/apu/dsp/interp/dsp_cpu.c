@@ -3,6 +3,7 @@
  *
  * Copyright (c) 2015 espes
  * Copyright (c) 2020-2025 Matt Borgerson
+ * Copyright (c) 2026 Will Bonnett
  *
  * Adapted from Hatari DSP M56001 emulation
  * (C) 2003-2008 ARAnyM developer team
@@ -26,9 +27,10 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "dsp_cpu.h"
-#include "dsp56k_jit_arm64.h"
 #include "debug.h"
 #include "trace.h"
+#include "dsp.h"
+#include "ep_yrom.h"
 
 #define BITMASK(x)  ((1<<(x))-1)
 
@@ -51,7 +53,6 @@
  **********************************/
 
 static void dsp_postexecute_update_pc(dsp_core_t* dsp);
-static inline void dsp_do_loop_edge(dsp_core_t *dsp);
 static void dsp_postexecute_interrupts(dsp_core_t* dsp);
 
 static uint32_t read_memory_p(dsp_core_t* dsp, uint32_t address);
@@ -112,20 +113,20 @@ static const int registers_mask[64] = {
     24, 24, 8, 8,
     24, 24, 24, 24,
 
-    16, 16, 16, 16,
-    16, 16, 16, 16,
-    16, 16, 16, 16,
-    16, 16, 16, 16,
+    24, 24, 24, 24,
+    24, 24, 24, 24,
+    24, 24, 24, 24,
+    24, 24, 24, 24,
 
-    16, 16, 16, 16,
-    16, 16, 16, 16,
+    24, 24, 24, 24,
+    24, 24, 24, 24,
     0, 0, 0, 0,
     0, 0, 0, 0,
 
     0, 0, 0, 0,
     0, 0, 0, 0,
-    0, 16, 8, 6,
-    16, 16, 16, 16
+    0, 24, 8, 6,
+    24, 24, 24, 24
 };
 
 #include "dsp_emu.c.inc"
@@ -158,9 +159,9 @@ static const OpcodeEntry nonparallel_opcodes[] = {
     { "00000001010000001100d110", "and #xxxx, D", dis_and_long, emu_and_long },
     { "00000000iiiiiiii101110EE", "andi #xx, D", dis_andi, emu_andi },
     { "0000110000011101SiiiiiiD", "asl #ii, S2, D", dis_asl_imm, emu_asl_imm },
-    { "0000110000011110010SsssD", "asl S1, S2, D", NULL, NULL },
+    { "0000110000011110010SsssD", "asl S1, S2, D", NULL, emu_asl_reg },
     { "0000110000011100SiiiiiiD", "asr #ii, S2, D", dis_asr_imm, emu_asr_imm },
-    { "0000110000011110011SsssD", "asr S1, S2, D", NULL, NULL },
+    { "0000110000011110011SsssD", "asr S1, S2, D", NULL, emu_asr_reg },
     { "00001101000100000100CCCC", "bcc xxxx", dis_bcc_long, emu_bcc_long }, //??
     { "00000101CCCC01aaaa0aaaaa", "bcc xxx", dis_bcc_imm, emu_bcc_imm },
     { "0000110100011RRR0100CCCC", "bcc Rn", NULL, NULL },
@@ -188,7 +189,7 @@ static const OpcodeEntry nonparallel_opcodes[] = {
     { "0000110011pppppp0S1bbbbb", "brset #n, [X or Y]:pp, xxxx", dis_brset_pp, emu_brset_pp },
     { "0000010010qqqqqq0S1bbbbb", "brset #n, [X or Y]:qq, xxxx", NULL, NULL },
     { "0000110011DDDDDD101bbbbb", "brset #n, S, xxxx", dis_brset_reg, emu_brset_reg },
-    { "00001101000100000000CCCC", "bscc xxxx", NULL, NULL },
+    { "00001101000100000000CCCC", "bscc xxxx", NULL, emu_bscc_long },
     { "00000101CCCC00aaaa0aaaaa", "bscc xxx", NULL, NULL },
     { "0000110100011RRR0000CCCC", "bscc Rn", NULL, NULL },
     { "0000110110MMMRRR0S0bbbbb", "bsclr #n, [X or Y]:ea, xxxx", NULL, NULL, match_MMMRRR },
@@ -214,7 +215,7 @@ static const OpcodeEntry nonparallel_opcodes[] = {
     { "0000101110pppppp0S10bbbb", "btst #n, [X or Y]:pp", dis_btst_pp, emu_btst_pp },
     { "0000000101qqqqqq0S10bbbb", "btst #n, [X or Y]:qq", NULL, NULL },
     { "0000101111DDDDDD0110bbbb", "btst #n, D", dis_btst_reg, emu_btst_reg },
-    { "0000110000011110000000SD", "clb S, D", NULL, NULL },
+    { "0000110000011110000000SD", "clb S, D", NULL, emu_clb },
     { "0000000101iiiiii1000d101", "cmp #xx, S2", dis_cmp_imm, emu_cmp_imm },
     { "00000001010000001100d101", "cmp #xxxx, S2", dis_cmp_long, emu_cmp_long },
     { "00001100000111111111gggd", "cmpu S1, S2", dis_cmpu, emu_cmpu },
@@ -227,9 +228,9 @@ static const OpcodeEntry nonparallel_opcodes[] = {
     { "0000011000aaaaaa0S000000", "do [X or Y]:aa, expr", dis_do_aa, emu_do_aa },
     { "00000110iiiiiiii1000hhhh", "do #xxx, expr", dis_do_imm, emu_do_imm },
     { "0000011011DDDDDD00000000", "do S, expr", dis_do_reg, emu_do_reg },
-    { "000000000000001000000011", "do_f", NULL, NULL },
-    { "0000011001MMMRRR0S010000", "dor [X or Y]:ea, label", NULL, NULL, match_MMMRRR },
-    { "0000011000aaaaaa0S010000", "dor [X or Y]:aa, label", NULL, NULL },
+    { "000000000000000100000000", "do forever, expr", dis_do_forever, emu_do_forever },
+    { "0000011001MMMRRR0S010000", "dor [X or Y]:ea, label", NULL, emu_dor_ea, match_MMMRRR },
+    { "0000011000aaaaaa0S010000", "dor [X or Y]:aa, label", NULL, emu_dor_aa },
     { "00000110iiiiiiii1001hhhh", "dor #xxx, label", dis_dor_imm, emu_dor_imm },
     { "0000011011DDDDDD00010000", "dor S, label", dis_dor_reg, emu_dor_reg },
     { "000000000000001000000010", "dor_f", NULL, NULL },
@@ -239,11 +240,11 @@ static const OpcodeEntry nonparallel_opcodes[] = {
     { "0000110000011010000sSSSD", "extract S1, S2, D", NULL, NULL },
     { "0000110000011000000s000D", "extract #CO, S2, D", NULL, NULL },
     { "0000110000011010100sSSSD", "extractu S1, S2, D", NULL, NULL },
-    { "0000110000011000100s000D", "extractu #CO, S2, D", NULL, NULL },
+    { "0000110000011000100s000D", "extractu #CO, S2, D", NULL, emu_extractu_imm },
     { "000000000000000000000101", "ill", NULL, emu_illegal },
     { "00000000000000000000100d", "inc D", NULL, emu_inc },
     { "00001100000110110qqqSSSD", "insert S1, S2, D", NULL, NULL },
-    { "00001100000110010qqq000D", "insert #CO, S2, D", NULL, NULL },
+    { "00001100000110010qqq000D", "insert #CO, S2, D", NULL, emu_insert_imm },
     { "00001110CCCCaaaaaaaaaaaa", "jcc xxx", dis_jcc_imm, emu_jcc_imm },
     { "0000101011MMMRRR1010CCCC", "jcc ea", dis_jcc_ea, emu_jcc_ea, match_MMMRRR },
     { "0000101001MMMRRR1S00bbbb", "jclr #n, [X or Y]:ea, xxxx", dis_jclr_ea, emu_jclr_ea, match_MMMRRR },
@@ -276,7 +277,7 @@ static const OpcodeEntry nonparallel_opcodes[] = {
     { "0000010001000000010ddddd", "lra xxxx, D", NULL, NULL },
     { "000011000001111010iiiiiD", "lsl #ii, D", dis_lsl_imm, emu_lsl_imm },
     { "00001100000111100001sssD", "lsl S, D", NULL, NULL },
-    { "000011000001111011iiiiiD", "lsr #ii, D", NULL, NULL },
+    { "000011000001111011iiiiiD", "lsr #ii, D", NULL, emu_lsr_imm },
     { "00001100000111100011sssD", "lsr S, D", NULL, NULL },
     { "00000100010MMRRR000ddddd", "lua ea, D", dis_lua, emu_lua },
     { "0000010000aaaRRRaaaadddd", "lua (Rn + aa), D", dis_lua_rel, emu_lua_rel },
@@ -287,7 +288,7 @@ static const OpcodeEntry nonparallel_opcodes[] = {
     { "000000010100000111qqdk11", "macri #xxxx, S, D", NULL, NULL },
     { "00001100000110111000sssD", "merge S, D", NULL, NULL },
     { "0000101001110RRR1WDDDDDD", "move X:(Rn + xxxx) <-> R", dis_move_x_long, emu_move_x_long },
-    { "0000101101110RRR1WDDDDDD", "move Y:(Rn + xxxx) <-> R", NULL, NULL },
+    { "0000101101110RRR1WDDDDDD", "move Y:(Rn + xxxx) <-> R", NULL, emu_move_y_long },
     { "0000001aaaaaaRRR1a0WDDDD", "move X:(Rn + xxx) <-> R", dis_move_x_imm, emu_move_x_imm },
     { "0000001aaaaaaRRR1a1WDDDD", "move Y:(Rn + xxx) <-> R", dis_move_y_imm, emu_move_y_imm },
     { "00000101W1MMMRRR0s1ddddd", "movec [X or Y]:ea <-> R", dis_movec_ea, emu_movec_ea, match_MMMRRR },
@@ -376,17 +377,12 @@ void dsp56k_reset_cpu(dsp_core_t* dsp)
     memset(dsp->periph, 0, sizeof(dsp->periph));
     memset(dsp->stack, 0, sizeof(dsp->stack));
     memset(dsp->registers, 0, sizeof(dsp->registers));
-    memset(dsp->xram, 0, sizeof(dsp->xram));
-    memset(dsp->yram, 0, sizeof(dsp->yram));
-    for (i = 0; i < DSP_PRAM_SIZE; i++) {
-        dsp->pram[i] = 0x00cacaca;
-    }
 
     /* Registers */
     dsp->pc = 0x0000;
     dsp->registers[DSP_REG_OMR]=0x02;
     for (i=0;i<8;i++) {
-        dsp->registers[DSP_REG_M0+i]=0x00ffff;
+        dsp->registers[DSP_REG_M0+i]=0xffffff;
     }
 
     /* Interruptions */
@@ -402,6 +398,18 @@ void dsp56k_reset_cpu(dsp_core_t* dsp)
 
     /* Misc */
     dsp->loop_rep = 0;
+    dsp->is_idle = false;
+    dsp->cycle_count = 0;
+    dsp->spin_count = 0;
+    dsp->last_spin_pc = 0xFFFFFFFF;
+    dsp->last_hbar_poll_pc = 0xFFFFFFFF;
+    dsp->last_hbar_poll_cycle = 0;
+    dsp->mem_write_gen = 0;
+    dsp->last_hbar_write_gen = 0;
+    if (dsp->opaque) {
+        dsp_set_halt_requested((DSPState *)dsp->opaque, false);
+    }
+    memset(dsp->predecode_table, 0, sizeof(dsp->predecode_table));
 
 
     /* runtime shit */
@@ -595,24 +603,55 @@ static const char* disasm_get_instruction_text(dsp_core_t* dsp)
     return dsp->disasm_str_instr2;
 }
 
+const dsp_decoded_op_t *dsp_predecode_word(dsp_core_t *dsp, uint32_t pc)
+{
+    uint32_t idx = pc & (DSP_PRAM_SIZE - 1);
+    uint32_t inst = dsp->pram[idx];
+    dsp_decoded_op_t *op = &dsp->predecode_table[idx];
+
+    *op = (dsp_decoded_op_t){0};
+
+    if (inst >= 0x100000) {
+        op->flags = DSP_OP_FLAG_VALID | DSP_OP_FLAG_PARALLEL;
+        op->inst_len = 1;
+        op->instr_cycle = 2;
+        op->ea_mode = (inst >> 8) & 0x3F;
+        op->alu_handler = opcodes_alu[inst & 0xFF];
+        op->handler = (dsp_exec_fn_t)(void *)opcodes_parmove[(inst >> 20) & 0xF];
+    } else {
+        const OpcodeEntry *entry = lookup_opcode(inst);
+        if (entry && entry->emu_func) {
+            op->handler = (dsp_exec_fn_t)(void *)entry->emu_func;
+        } else {
+            op->handler = (dsp_exec_fn_t)(void *)emu_undefined;
+        }
+        op->flags = DSP_OP_FLAG_VALID;
+        op->inst_len = 1;
+        op->instr_cycle = 2;
+    }
+
+    return op;
+}
+
 void dsp56k_execute_instruction(dsp_core_t* dsp)
 {
+    uint32_t entry_pc = dsp->pc;
     trace_dsp56k_execute_instruction(dsp->is_gp, dsp->pc);
-
-    uint32_t disasm_return = 0;
     dsp->disasm_memory_ptr = 0;
 
-    /* Decode and execute current instruction */
-    dsp->cur_inst = read_memory_p(dsp, dsp->pc);
+    const dsp_decoded_op_t *op = &dsp->predecode_table[dsp->pc];
+    if (__builtin_expect(!(op->flags & DSP_OP_FLAG_VALID), 0)) {
+        op = dsp_predecode_word(dsp, dsp->pc);
+    }
 
-    /* Initialize instruction size and cycle counter */
-    dsp->cur_inst_len = 1;
-    dsp->instr_cycle = 2;
+    /* Set current instruction word and default timing */
+    dsp->cur_inst = dsp->pram[dsp->pc];
+    dsp->cur_inst_len = op->inst_len;
+    dsp->instr_cycle = op->instr_cycle;
 
+    uint32_t disasm_return = 0;
     bool tracing = TRACE_DSP_DISASM || trace_event_get_state(TRACE_DSP56K_EXECUTE_INSTRUCTION_DISASM);
-
-    /* Disasm current instruction ? (trace mode only) */
-    if (tracing) {
+    if (__builtin_expect(tracing, 0)) {
         disasm_return = disasm_instruction(dsp, DSP_TRACE_MODE);
         if (disasm_return) {
             const char *text = disasm_get_instruction_text(dsp);
@@ -626,29 +665,11 @@ void dsp56k_execute_instruction(dsp_core_t* dsp)
         }
     }
 
-    if (dsp->cur_inst < 0x100000) {
-        /*
-         * pram_opcache now caches the resolved emu_func_t directly
-         * (previously it cached const OpcodeEntry * and we did the
-         * op->emu_func load + NULL-branch per instruction). For
-         * opcodes without a dedicated handler we cache emu_undefined,
-         * which already logs. Saves one dependent load + one branch
-         * on the DSP dispatch hot loop.
-         */
-        emu_func_t func = (emu_func_t)dsp->pram_opcache[dsp->pc];
-        if (func == NULL) {
-            const OpcodeEntry *op = lookup_opcode(dsp->cur_inst);
-            func = op->emu_func ? op->emu_func : emu_undefined;
-            dsp->pram_opcache[dsp->pc] = (const void *)func;
-        }
-        func(dsp);
-    } else {
-        /* Do parallel move read */
-        opcodes_parmove[(dsp->cur_inst>>20) & BITMASK(4)](dsp);
-    }
+    /* Single flat dispatch for 100% of instructions */
+    op->handler(dsp, op);
 
     /* Disasm current instruction ? (trace mode only) */
-    if (tracing && disasm_return) {
+    if (__builtin_expect(tracing && disasm_return, 0)) {
         if (TRACE_DSP_DISASM_REG) {
             disasm_reg_compare(dsp);
         }
@@ -666,6 +687,27 @@ void dsp56k_execute_instruction(dsp_core_t* dsp)
 
     /* Process the PC */
     dsp_postexecute_update_pc(dsp);
+
+    /* Centralized Spin-Wait Evaluation */
+    bool in_finite_do = (dsp->registers[DSP_REG_SR] & (1 << DSP_SR_LF)) &&
+                        !(dsp->registers[DSP_REG_SR] & (1 << DSP_SR_FV));
+    if (dsp->pc == entry_pc && !dsp->loop_rep && !in_finite_do) {
+        if (entry_pc == dsp->last_spin_pc) {
+            dsp->spin_count++;
+            if (dsp->spin_count >= 16) {
+                dsp->is_idle = true;
+                if (dsp->opaque) {
+                    dsp_set_halt_requested((DSPState *)dsp->opaque, true);
+                }
+                dsp->spin_count = 0;
+            }
+        } else {
+            dsp->last_spin_pc = entry_pc;
+            dsp->spin_count = 1;
+        }
+    } else {
+        dsp->spin_count = 0;
+    }
 
     /* Process Interrupts */
     dsp_postexecute_interrupts(dsp);
@@ -724,30 +766,31 @@ static void dsp_postexecute_update_pc(dsp_core_t* dsp)
 
         /* Did we execute the last instruction in loop ? */
         if (dsp->pc == dsp->registers[DSP_REG_LA] + 1) {
-            dsp_do_loop_edge(dsp);
+            /* Check if this is a DO FOREVER loop */
+            if (dsp->registers[DSP_REG_SR] & (1 << DSP_SR_FV)) {
+                /* Infinite loop: do not decrement LC. Jump back to loop start address in SSH */
+                dsp->pc = dsp->stack[0][dsp->registers[DSP_REG_SP] & DSP_SP_MASK];
+            } else {
+                /* Standard DO loop: decrement LC */
+                dsp->registers[DSP_REG_LC] = (dsp->registers[DSP_REG_LC] - 1) & BITMASK(24);
+                if (dsp->registers[DSP_REG_LC] == 0) {
+                    /* Loop finished: pop Level 2 (PC, SR) */
+                    uint32_t saved_pc, saved_sr;
+
+                    dsp_stack_pop(dsp, &saved_pc, &saved_sr);
+
+                    /* Restore status flags */
+                    dsp->registers[DSP_REG_SR] &= ~((1 << DSP_SR_LF) | (1 << DSP_SR_FV));
+                    dsp->registers[DSP_REG_SR] |= saved_sr & ((1 << DSP_SR_LF) | (1 << DSP_SR_FV));
+
+                    /* Pop Level 1 (LA, LC) */
+                    dsp_stack_pop(dsp, &dsp->registers[DSP_REG_LA], &dsp->registers[DSP_REG_LC]);
+                } else {
+                    /* Repeat loop */
+                    dsp->pc = dsp->stack[0][dsp->registers[DSP_REG_SP] & DSP_SP_MASK];
+                }
+            }
         }
-    }
-}
-
-/* The DO-loop edge: pc has just advanced to LA + 1 under SR.LF. Shared
- * with the JIT, which runs the rest of dsp_postexecute_update_pc
- * inline and calls dsp56k_jit_helper_do_loop_edge only here. */
-static inline void dsp_do_loop_edge(dsp_core_t *dsp)
-{
-    --dsp->registers[DSP_REG_LC];
-    dsp->registers[DSP_REG_LC] &= BITMASK(16);
-
-    if (dsp->registers[DSP_REG_LC] == 0) {
-        /* end of loop */
-        uint32_t saved_pc, saved_sr;
-
-        dsp_stack_pop(dsp, &saved_pc, &saved_sr);
-        dsp->registers[DSP_REG_SR] &= 0x7f;
-        dsp->registers[DSP_REG_SR] |= saved_sr & (1<<DSP_SR_LF);
-        dsp_stack_pop(dsp, &dsp->registers[DSP_REG_LA], &dsp->registers[DSP_REG_LC]);
-    } else {
-        /* Loop one more time */
-        dsp->pc = dsp->registers[DSP_REG_SSH];
     }
 }
 
@@ -766,6 +809,11 @@ void dsp56k_add_interrupt(dsp_core_t* dsp, uint16_t inter)
     if (dsp->interrupt_is_pending[inter] == 0) {
         dsp->interrupt_is_pending[inter] = 1;
         dsp->interrupt_counter ++;
+    }
+
+    dsp->is_idle = false;
+    if (dsp->opaque) {
+        dsp_set_halt_requested((DSPState *)dsp->opaque, false);
     }
 }
 
@@ -796,7 +844,7 @@ static void dsp_postexecute_interrupts(dsp_core_t* dsp)
                 if ( ((instr & 0xfff000) == 0x0d0000) || ((instr & 0xffc0ff) == 0x0bc080) ) {
                     dsp->interrupt_state = DSP_INTERRUPT_LONG;
                     dsp_stack_push(dsp, dsp->interrupt_save_pc, dsp->registers[DSP_REG_SR], 0);
-                    dsp->registers[DSP_REG_SR] &= BITMASK(16)-((1<<DSP_SR_LF)|(1<<DSP_SR_FV)  |
+                    dsp->registers[DSP_REG_SR] &= ~((1<<DSP_SR_LF)|(1<<DSP_SR_FV)  |
                                             (1<<DSP_SR_S1)|(1<<DSP_SR_S0) |
                                             (1<<DSP_SR_I0)|(1<<DSP_SR_I1));
                     dsp->registers[DSP_REG_SR] |= dsp->interrupt_ipl_to_raise<<DSP_SR_I0;
@@ -810,7 +858,7 @@ static void dsp_postexecute_interrupts(dsp_core_t* dsp)
                     if ( ((instr & 0xfff000) == 0x0d0000) || ((instr & 0xffc0ff) == 0x0bc080) ) {
                         dsp->interrupt_state = DSP_INTERRUPT_LONG;
                         dsp_stack_push(dsp, dsp->interrupt_save_pc, dsp->registers[DSP_REG_SR], 0);
-                        dsp->registers[DSP_REG_SR] &= BITMASK(16)-((1<<DSP_SR_LF)|(1<<DSP_SR_FV)  |
+                        dsp->registers[DSP_REG_SR] &= ~((1<<DSP_SR_LF)|(1<<DSP_SR_FV)  |
                                                 (1<<DSP_SR_S1)|(1<<DSP_SR_S0) |
                                                 (1<<DSP_SR_I0)|(1<<DSP_SR_I1));
                         dsp->registers[DSP_REG_SR] |= dsp->interrupt_ipl_to_raise<<DSP_SR_I0;
@@ -904,6 +952,14 @@ static void dsp_postexecute_interrupts(dsp_core_t* dsp)
  *  Read/Write memory functions
  **********************************/
 
+static inline bool dsp_core_is_gp(dsp_core_t *dsp)
+{
+    if (dsp->opaque) {
+        return ((DSPState *)dsp->opaque)->is_gp;
+    }
+    return dsp->is_gp;
+}
+
 static uint32_t read_memory_p(dsp_core_t* dsp, uint32_t address)
 {
     assert((address & 0xFF000000) == 0);
@@ -911,6 +967,26 @@ static uint32_t read_memory_p(dsp_core_t* dsp, uint32_t address)
     uint32_t r = ldl_le_p(&dsp->pram[address]);
     assert((r & 0xFF000000) == 0);
     return r;
+}
+
+static uint32_t read_memory_y(dsp_core_t* dsp, uint32_t address)
+{
+    assert((address & 0xFF000000) == 0);
+    if (address >= DSP_PERIPH_BASE) {
+        assert(dsp->read_peripheral);
+        return dsp->read_peripheral(dsp, address) & 0x00FFFFFF;
+    }
+    if (!dsp_core_is_gp(dsp)) {
+        if (address >= 0x0800 && address <= 0x0FFF) {
+            return ep_yrom[address - 0x0800] & 0x00FFFFFF;
+        }
+    }
+    if (address < DSP_YRAM_SIZE) {
+        return dsp->yram[address];
+    } else {
+        fprintf(stderr, "Out of bounds Y read at %x!\n", address);
+        return 0x00FFFFFF;
+    }
 }
 
 uint32_t dsp56k_read_memory(dsp_core_t* dsp, int space, uint32_t address)
@@ -925,58 +1001,24 @@ uint32_t dsp56k_read_memory(dsp_core_t* dsp, int space, uint32_t address)
             return dsp->mixbuffer[address-DSP_MIXBUFFER_BASE];
         } else if (address >= 0xc00 && address < 0xc00+DSP_MIXBUFFER_SIZE) {
             return dsp->mixbuffer[address-0xc00];
+        } else if (address >= 0x4000 && address < 0x6000) {
+            return 0; /* EP external aperture read */
         } else {
             if (address < DSP_XRAM_SIZE) {
                 return dsp->xram[address];
             } else {
-                fprintf(stderr, "Out of bounds read at %x!\n", address);
+                DPRINTF("Out of bounds read at %x!\n", address);
                 return 0x00FFFFFF; // FIXME: What does the DSP actually do in this case?
             }
         }
     } else if (space == DSP_SPACE_Y) {
-        if (!dsp->is_gp && address >= 0x0800 && address < 0x1000) {
-            return 0;
-        }
-        /* Unmapped Y reads 0 (silicon probe, upstream PR #3047) */
-        return address < DSP_YRAM_SIZE ? dsp->yram[address] : 0;
+        return read_memory_y(dsp, address);
     } else if (space == DSP_SPACE_P) {
         return read_memory_p(dsp, address);
     } else {
         assert(!"Invalid dsp space in read memory");
         return 0;
     }
-}
-
-/*
- * The words dsp56k_read_memory / dsp56k_write_memory would reach for
- * address .. address + count - 1 when they are plain X or Y RAM in one
- * array (no peripheral, no window edge), else NULL.
- */
-uint32_t *dsp56k_memory_span(dsp_core_t *dsp, int space, uint32_t address,
-                             uint32_t count)
-{
-    uint32_t end = address + count;
-
-    if (space == DSP_SPACE_Y) {
-        if (!dsp->is_gp && address >= 0x0800 && address < 0x1000) {
-            return NULL;
-        }
-        return end <= DSP_YRAM_SIZE ? &dsp->yram[address] : NULL;
-    }
-    if (space != DSP_SPACE_X) {
-        return NULL;
-    }
-    if (end <= 0xc00) {
-        return &dsp->xram[address];
-    }
-    if (address >= 0xc00 && end <= 0xc00 + DSP_MIXBUFFER_SIZE) {
-        return &dsp->mixbuffer[address - 0xc00];
-    }
-    if (address >= DSP_MIXBUFFER_BASE &&
-        end <= DSP_MIXBUFFER_BASE + DSP_MIXBUFFER_SIZE) {
-        return &dsp->mixbuffer[address - DSP_MIXBUFFER_BASE];
-    }
-    return NULL;
 }
 
 void dsp56k_write_memory(dsp_core_t* dsp, int space, uint32_t address, uint32_t value)
@@ -992,6 +1034,8 @@ static void write_memory_raw(dsp_core_t* dsp, int space, uint32_t address, uint3
     assert((value & 0xFF000000) == 0);
     assert((address & 0xFF000000) == 0);
 
+    dsp->mem_write_gen++;
+
     if (space == DSP_SPACE_X) {
         if (address >= DSP_PERIPH_BASE) {
             assert(dsp->write_peripheral);
@@ -1001,32 +1045,40 @@ static void write_memory_raw(dsp_core_t* dsp, int space, uint32_t address, uint3
             dsp->mixbuffer[address-DSP_MIXBUFFER_BASE] = value;
         } else if (address >= 0xc00 && address < 0xc00+DSP_MIXBUFFER_SIZE) {
             dsp->mixbuffer[address-0xc00] = value;
+        } else if (address >= 0x4000 && address < 0x6000) {
+            /* EP external memory aperture write - safely accept */
+            return;
         } else {
-            assert(address < DSP_XRAM_SIZE);
-            dsp->xram[address] = value;
+            if (address < DSP_XRAM_SIZE) {
+                dsp->xram[address] = value;
+            } else {
+                DPRINTF("Out of bounds X write at %x! (val: 0x%06x)\n", address, value);
+            }
         }
     } else if (space == DSP_SPACE_Y) {
-        if (!dsp->is_gp && address >= 0x0800 && address < 0x1000) {
+        if (address >= DSP_PERIPH_BASE) {
+            assert(dsp->write_peripheral);
+            dsp->write_peripheral(dsp, address, value);
             return;
         }
-        /* Unmapped Y ignores writes (silicon probe, upstream PR #3047) */
+        if (!dsp_core_is_gp(dsp) && address >= 0x0800 && address <= 0x0FFF) {
+            /* EP on-chip Y data ROM (read-only factory ROM) - drop write */
+            return;
+        }
         if (address < DSP_YRAM_SIZE) {
             dsp->yram[address] = value;
+        } else {
+            fprintf(stderr, "Out of bounds Y write at %x!\n", address);
         }
     } else if (space == DSP_SPACE_P) {
         assert(address < DSP_PRAM_SIZE);
-        /*
-         * Rewriting a word with its own value (the EP re-DMAs the same
-         * overlay about 24 times a pass) leaves the decoded instruction
-         * and every translation valid.
-         */
-        if (ldl_le_p(&dsp->pram[address]) == value) {
-            return;
-        }
         stl_le_p(&dsp->pram[address], value);
-        dsp->pram_opcache[address] = NULL;
-        /* Any translated JIT block that covers this PC is now stale. */
-        dsp56k_jit_invalidate(dsp, address);
+        if (!(dsp->predecode_table[address].flags & DSP_OP_FLAG_IMMUTABLE)) {
+            dsp->predecode_table[address].flags = 0;
+            if (address > 0 && !(dsp->predecode_table[address - 1].flags & DSP_OP_FLAG_IMMUTABLE)) {
+                dsp->predecode_table[address - 1].flags = 0;
+            }
+        }
     } else {
         assert(!"Invalid dsp space in write raw memory");
     }
@@ -1086,7 +1138,7 @@ static void dsp_write_reg(dsp_core_t* dsp, uint32_t numreg, uint32_t value)
             dsp->registers[DSP_REG_OMR] = value & 0xc7;
             break;
         case DSP_REG_SR:
-            dsp->registers[DSP_REG_SR] = value & 0xaf7f;
+            dsp->registers[DSP_REG_SR] = value & (0xaf7f | (1 << DSP_SR_FV));
             break;
         case DSP_REG_SP:
             stack_error = dsp->registers[DSP_REG_SP] & (3<<DSP_SP_SE);
@@ -1104,15 +1156,12 @@ static void dsp_write_reg(dsp_core_t* dsp, uint32_t numreg, uint32_t value)
             dsp_compute_ssh_ssl(dsp);
             break;
         case DSP_REG_SSH:
-            dsp_stack_push(dsp, value, 0, 1);
+            dsp_stack_push_ssh(dsp, value);
             break;
         case DSP_REG_SSL:
             numreg = dsp->registers[DSP_REG_SP] & BITMASK(4);
-            if (numreg == 0) {
-                value = 0;
-            }
-            dsp->stack[1][numreg] = value & BITMASK(16);
-            dsp->registers[DSP_REG_SSL] = value & BITMASK(16);
+            dsp->stack[1][numreg] = value & BITMASK(24);
+            dsp->registers[DSP_REG_SSL] = value & BITMASK(24);
             break;
         default:
             dsp->registers[numreg] = value;
@@ -1125,6 +1174,18 @@ static void dsp_write_reg(dsp_core_t* dsp, uint32_t numreg, uint32_t value)
  *  Stack push/pop
  **********************************/
 
+void dsp_stack_push_ssh(dsp_core_t* dsp, uint32_t value)
+{
+    dsp_stack_push(dsp, value, 0, 1);
+}
+
+uint32_t dsp_stack_pop_ssh(dsp_core_t* dsp)
+{
+    uint32_t value = 0, dummy = 0;
+    dsp_stack_pop(dsp, &value, &dummy);
+    return value;
+}
+
 static void dsp_stack_push(dsp_core_t* dsp, uint32_t curpc, uint32_t cursr, uint16_t sshOnly)
 {
     uint32_t stack_error, underflow, stack;
@@ -1132,7 +1193,6 @@ static void dsp_stack_push(dsp_core_t* dsp, uint32_t curpc, uint32_t cursr, uint
     stack_error = dsp->registers[DSP_REG_SP] & (1<<DSP_SP_SE);
     underflow = dsp->registers[DSP_REG_SP] & (1<<DSP_SP_UF);
     stack = (dsp->registers[DSP_REG_SP] & BITMASK(4)) + 1;
-
 
     if ((stack_error==0) && (stack & (1<<DSP_SP_SE))) {
         /* Stack full, raise interrupt */
@@ -1145,46 +1205,47 @@ static void dsp_stack_push(dsp_core_t* dsp, uint32_t curpc, uint32_t cursr, uint
     dsp->registers[DSP_REG_SP] = (underflow | stack_error | stack) & BITMASK(6);
     stack &= BITMASK(4);
 
-    if (stack) {
-        /* SSH part */
-        dsp->stack[0][stack] = curpc & BITMASK(16);
-        /* SSL part, if instruction is not like "MOVEC xx, SSH"  */
-        if (sshOnly == 0) {
-            dsp->stack[1][stack] = cursr & BITMASK(16);
-        }
-    } else {
-        dsp->stack[0][0] = 0;
-        dsp->stack[1][0] = 0;
+    /* SSH part */
+    dsp->stack[0][stack] = curpc & BITMASK(24);
+    /* SSL part, if instruction is not like "MOVEC xx, SSH" */
+    if (sshOnly == 0) {
+        dsp->stack[1][stack] = cursr & BITMASK(24);
     }
 
     /* Update SSH and SSL registers */
-    dsp->registers[DSP_REG_SSH] = dsp->stack[0][stack];
-    dsp->registers[DSP_REG_SSL] = dsp->stack[1][stack];
+    dsp->registers[DSP_REG_SSH] = dsp->stack[0][stack] & BITMASK(24);
+    dsp->registers[DSP_REG_SSL] = dsp->stack[1][stack] & BITMASK(24);
 }
 
 static void dsp_stack_pop(dsp_core_t* dsp, uint32_t *newpc, uint32_t *newsr)
 {
-    uint32_t stack_error, underflow, stack;
+    uint32_t stack_error, underflow, cur_stack, new_stack;
+
+    cur_stack = dsp->registers[DSP_REG_SP] & BITMASK(4);
+    if (newpc) {
+        *newpc = dsp->stack[0][cur_stack] & BITMASK(24);
+    }
+    if (newsr) {
+        *newsr = dsp->stack[1][cur_stack] & BITMASK(24);
+    }
 
     stack_error = dsp->registers[DSP_REG_SP] & (1<<DSP_SP_SE);
     underflow = dsp->registers[DSP_REG_SP] & (1<<DSP_SP_UF);
-    stack = (dsp->registers[DSP_REG_SP] & BITMASK(4)) - 1;
+    new_stack = cur_stack - 1;
 
-    if ((stack_error==0) && (stack & (1<<DSP_SP_SE))) {
-        /* Stack empty*/
+    if ((stack_error==0) && (new_stack & (1<<DSP_SP_SE))) {
+        /* Stack empty / underflow */
         dsp56k_add_interrupt(dsp, DSP_INTER_STACK_ERROR);
         DPRINTF("Dsp: Stack underflow\n");
         if (dsp->exception_debugging)
             assert(!"Dsp stack underflow");
     }
 
-    dsp->registers[DSP_REG_SP] = (underflow | stack_error | stack) & BITMASK(6);
-    stack &= BITMASK(4);
-    *newpc = dsp->registers[DSP_REG_SSH];
-    *newsr = dsp->registers[DSP_REG_SSL];
+    dsp->registers[DSP_REG_SP] = (underflow | stack_error | new_stack) & BITMASK(6);
+    new_stack &= BITMASK(4);
 
-    dsp->registers[DSP_REG_SSH] = dsp->stack[0][stack];
-    dsp->registers[DSP_REG_SSL] = dsp->stack[1][stack];
+    dsp->registers[DSP_REG_SSH] = dsp->stack[0][new_stack] & BITMASK(24);
+    dsp->registers[DSP_REG_SSL] = dsp->stack[1][new_stack] & BITMASK(24);
 }
 
 static void dsp_compute_ssh_ssl(dsp_core_t* dsp)
@@ -1193,8 +1254,8 @@ static void dsp_compute_ssh_ssl(dsp_core_t* dsp)
 
     stack = dsp->registers[DSP_REG_SP];
     stack &= BITMASK(4);
-    dsp->registers[DSP_REG_SSH] = dsp->stack[0][stack];
-    dsp->registers[DSP_REG_SSL] = dsp->stack[1][stack];
+    dsp->registers[DSP_REG_SSH] = dsp->stack[0][stack] & BITMASK(24);
+    dsp->registers[DSP_REG_SSL] = dsp->stack[1][stack] & BITMASK(24);
 }
 
 
@@ -1319,64 +1380,20 @@ static uint16_t dsp_sub56(uint32_t *source, uint32_t *dest)
 
 static void dsp_mul56(uint32_t source1, uint32_t source2, uint32_t *dest, uint8_t signe)
 {
-    uint32_t part[4], zerodest[3], value;
-
-    /* Multiply: D = S1*S2 */
-    if (source1 & (1<<23)) {
-        signe ^= 1;
-        source1 = (1<<24) - source1;
-    }
-    if (source2 & (1<<23)) {
-        signe ^= 1;
-        source2 = (1<<24) - source2;
-    }
-
-    /* bits 0-11 * bits 0-11 */
-    part[0]=(source1 & BITMASK(12))*(source2 & BITMASK(12));
-    /* bits 12-23 * bits 0-11 */
-    part[1]=((source1>>12) & BITMASK(12))*(source2 & BITMASK(12));
-    /* bits 0-11 * bits 12-23 */
-    part[2]=(source1 & BITMASK(12))*((source2>>12)  & BITMASK(12));
-    /* bits 12-23 * bits 12-23 */
-    part[3]=((source1>>12) & BITMASK(12))*((source2>>12) & BITMASK(12));
-
-    /* Calc dest 2 */
-    dest[2] = part[0];
-    dest[2] += (part[1] & BITMASK(12)) << 12;
-    dest[2] += (part[2] & BITMASK(12)) << 12;
-
-    /* Calc dest 1 */
-    dest[1] = (part[1]>>12) & BITMASK(12);
-    dest[1] += (part[2]>>12) & BITMASK(12);
-    dest[1] += part[3];
-
-    /* Calc dest 0 */
-    dest[0] = 0;
-
-    /* Add carries */
-    value = (dest[2]>>24) & BITMASK(8);
-    if (value) {
-        dest[1] += value;
-        dest[2] &= BITMASK(24);
-    }
-    value = (dest[1]>>24) & BITMASK(8);
-    if (value) {
-        dest[0] += value;
-        dest[1] &= BITMASK(24);
-    }
-
-    /* Get rid of extra sign bit */
-    dsp_asl56(dest, 1);
+    int64_t s1 = (int64_t)signextend24(source1);
+    int64_t s2 = (int64_t)signextend24(source2);
+    int64_t prod = s1 * s2;
 
     if (signe) {
-        zerodest[0] = zerodest[1] = zerodest[2] = 0;
-
-        dsp_sub56(dest, zerodest);
-
-        dest[0] = zerodest[0];
-        dest[1] = zerodest[1];
-        dest[2] = zerodest[2];
+        prod = -prod;
     }
+
+    /* Fractional multiplication: Q23 x Q23 -> Q46, left-shift 1 to Q47 */
+    uint64_t u_prod = (uint64_t)prod << 1;
+
+    dest[2] = (uint32_t)(u_prod & 0x00FFFFFF);
+    dest[1] = (uint32_t)((u_prod >> 24) & 0x00FFFFFF);
+    dest[0] = (uint32_t)((u_prod >> 48) & BITMASK(8));
 }
 
 static void dsp_rnd56(dsp_core_t* dsp, uint32_t *dest)
@@ -1422,610 +1439,10 @@ static void dsp_rnd56(dsp_core_t* dsp, uint32_t *dest)
 }
 
 static uint32_t dsp_signextend(int bits, uint32_t v) {
+    if (__builtin_expect(bits == 24, 1)) {
+        return (uint32_t)signextend24(v);
+    }
     const int shift = sizeof(int)*8 - bits;
     assert(shift > 0);
     return (uint32_t)(((int32_t)v << shift) >> shift);
 }
-
-/* ============================================================== *
- * JIT helper shims
- *
- * These are called from the JIT's translated code (see dsp56k_jit_arm64.c).
- * They live here because the static emu_* symbols and the
- * nonparallel_opcodes[] table are in scope at this file.
- * ============================================================== */
-
-#if DSP56K_JIT_SUPPORTED
-
-void dsp56k_jit_helper_postexecute_update_pc(dsp_core_t *dsp)
-{
-    dsp_postexecute_update_pc(dsp);
-}
-
-void dsp56k_jit_helper_do_loop_edge(dsp_core_t *dsp)
-{
-    dsp_do_loop_edge(dsp);
-}
-
-void dsp56k_jit_helper_postexecute_interrupts(dsp_core_t *dsp)
-{
-    dsp_postexecute_interrupts(dsp);
-}
-
-/*
- * Phase 8 pin-audit diagnostic. Called by the JIT's per-op pin
- * check (XEMU_DSP_JIT_PIN_AUDIT=1) when the packed 56-bit A or
- * B register read from dsp->registers[] disagrees with the value
- * the JIT was holding in the pinned x26 / x27 register. `which`
- * is 0 for A, 1 for B; `pin_lo` / `pin_hi` are the pin's 64-bit
- * contents split into two u32 halves (so the ARM64 emitter can
- * pass them via the standard x0..x3 ABI without needing an x
- * argument slot). `pc` is the block's current PC and `inst` is
- * the raw 24-bit instruction word that just finished emitting —
- * together they let us grep dsp56k_jit_dump / dsp_emu.c to figure
- * out which emitter leaked the pin.
- *
- * Prints a one-line divergence report and increments an internal
- * counter the JIT surfaces via XEMU_DSP_JIT_STATS. We deliberately
- * DO NOT assert here — a single divergence might be recoverable
- * (the JIT's next BLR reload or emit_store_accu56 may resync) and
- * we want to see the full failure pattern, not crash on the first
- * event.
- */
-void dsp56k_jit_helper_pin_audit_fail(dsp_core_t *dsp, uint32_t which,
-                                   uint32_t pin_lo, uint32_t pin_hi,
-                                   uint32_t pc, uint32_t inst)
-{
-    uint64_t pin = ((uint64_t)pin_hi << 32) | pin_lo;
-
-    if (which < 2) {
-        /* A (which=0) or B (which=1): packed 56-bit sign-extended */
-        uint32_t off = which ? DSP_REG_B0 : DSP_REG_A0;
-        uint32_t a0 = dsp->registers[off]     & 0xFFFFFFu;
-        uint32_t a1 = dsp->registers[off + 1] & 0xFFFFFFu;
-        uint32_t a2 = dsp->registers[off + 2] & 0xFFu;
-        int8_t   a2s = (int8_t)a2;
-        int64_t expected = ((int64_t)a2s << 48) | ((int64_t)a1 << 24) |
-                           (int64_t)a0;
-        fprintf(stderr,
-                "DSP JIT pin audit FAIL: which=%c pc=0x%04x "
-                "inst=0x%06x pin=0x%016llx mem_packed=0x%016llx "
-                "(A2=0x%02x A1=0x%06x A0=0x%06x)\n",
-                which ? 'B' : 'A', pc, inst,
-                (unsigned long long)pin,
-                (unsigned long long)expected, a2, a1, a0);
-    } else {
-        /* X (which=2) or Y (which=3): packed 48-bit unsigned
-         * (low 24 = X0/Y0, bits 47:24 = X1/Y1). */
-        uint32_t lo_reg = (which == 2) ? DSP_REG_X0 : DSP_REG_Y0;
-        uint32_t hi_reg = (which == 2) ? DSP_REG_X1 : DSP_REG_Y1;
-        uint32_t lo = dsp->registers[lo_reg] & 0xFFFFFFu;
-        uint32_t hi = dsp->registers[hi_reg] & 0xFFFFFFu;
-        uint64_t expected = ((uint64_t)hi << 24) | lo;
-        fprintf(stderr,
-                "DSP JIT pin audit FAIL: which=%c pc=0x%04x "
-                "inst=0x%06x pin=0x%016llx mem_packed=0x%016llx "
-                "(%c1=0x%06x %c0=0x%06x)\n",
-                (which == 2) ? 'X' : 'Y', pc, inst,
-                (unsigned long long)pin,
-                (unsigned long long)expected,
-                (which == 2) ? 'X' : 'Y', hi,
-                (which == 2) ? 'X' : 'Y', lo);
-    }
-}
-
-emu_func_t dsp56k_jit_helper_lookup_emu(uint32_t inst)
-{
-    /* Non-asserting variant of lookup_opcode(): returns the handler
-     * if exactly one non-parallel opcode matches, else NULL. Called
-     * from the JIT translator; we CANNOT assert on miss because the
-     * translator may peek at bytes that are the second word of a
-     * 2-word instruction (i.e. immediate data, not an opcode). */
-    if (inst >= 0x100000) {
-        return NULL;
-    }
-    for (int i = 0; i < (int)ARRAY_SIZE(nonparallel_opcodes); i++) {
-        const OpcodeEntry *t = &nonparallel_opcodes[i];
-        uint32_t mask = nonparallel_matches[i][0];
-        uint32_t match = nonparallel_matches[i][1];
-        if ((inst & mask) != match) {
-            continue;
-        }
-        if (t->match_func && !t->match_func(inst)) {
-            continue;
-        }
-        return t->emu_func;
-    }
-    return NULL;
-}
-
-/*
- * Best-effort determination of an instruction's word length.
- * Returns 1 for single-word ops (the default), 2 for the known
- * 2-word forms whose second word is an immediate baked from
- * pram[pc+1]. Under-reporting is non-fatal — the JIT's runtime
- * PC-mismatch check will fire and exit the block — but costs an
- * extra block exit + retranslate on every occurrence, which for
- * calc_ea mode 6 parmoves was ~10% of all parmove ops on an
- * Azurik boot per the sentinel harness.
- *
- * 2-word forms covered:
- *
- *   (a) Long-immediate ALU: add_long / sub_long / cmp_long /
- *       and_long / or_long. Matches (inst & 0xFFFFF0) == 0x0140C0.
- *
- *   (b) Parmove with calc_ea mode 6 (aa — absolute-address).
- *       The calc_ea handler does `cur_inst_len++` + reads
- *       pram[pc+1] for the address. Parmove classes whose EA
- *       encoding can select mode 6:
- *
- *         pm_0 (select=0)               6-bit EA at inst[13:8]
- *         pm_1 (select=1)               6-bit EA at inst[13:8]
- *         pm_4 fall-through to pm_5     6-bit EA at inst[13:8],
- *           (select=4 AND NOT pm_4x)    gated by ea_form bit 14
- *         pm_5 (select=5/6/7)           6-bit EA at inst[13:8],
- *                                       gated by ea_form bit 14
- *
- *       Classes that cannot select mode 6:
- *         pm_2 (select=2): "R update" sub-variant uses a 5-bit EA
- *           (mode bit 2 is always 0 — modes 0-3 only); other
- *           sub-variants don't use calc_ea at all.
- *         pm_3 (select=3): literal-to-reg, no EA.
- *         pm_4x: its own long-accu helper, no calc_ea.
- *         pm_8 (select=8..15): two EAs but each has the mode bits
- *           constrained by the ea1/ea2 decoding (see
- *           emit_parmove_pm8) to values 1-4 only.
- *
- *       Mode 6 check: ea_mode = (inst >> 8) & 0x3f; mode = ea[5:3];
- *       mode == 6 (binary 110) iff the top 3 bits of ea_mode equal
- *       110, i.e. ((ea_mode >> 3) & 7) == 6.
- *
- * Other 2-word forms (brclr / brset long-abs, jclr long, movec
- * long, movem long, etc.) have the second word read inside their
- * emu_* handlers; they are block-terminators in the JIT path, and
- * the PC-mismatch exit check correctly catches the length
- * mismatch before the translator emits anything past them.
- */
-static bool parmove_has_mode6_ea(uint32_t inst)
-{
-    uint32_t select = (inst >> 20) & 0xfu;
-    bool ea_gated_by_ea_form = false;
-
-    switch (select) {
-    case 0:
-    case 1:
-        /* pm_0 / pm_1 always use calc_ea. */
-        break;
-    case 4:
-        /* pm_4x uses its own helper; only the fall-through to
-         * pm_5 uses calc_ea. pm_4x is distinguished by
-         * (inst & 0xf40000) == 0x400000. */
-        if ((inst & 0xf40000u) == 0x400000u) {
-            return false;
-        }
-        ea_gated_by_ea_form = true;
-        break;
-    case 5:
-    case 6:
-    case 7:
-        /* pm_5: calc_ea only when ea_form (bit 14) is set; when
-         * clear, pm_5 uses inst[13:8] directly as a short-absolute
-         * address (no calc_ea, no second word). */
-        ea_gated_by_ea_form = true;
-        break;
-    default:
-        /* pm_2, pm_3, pm_8: not mode-6-capable per the analysis
-         * in the block-comment above. */
-        return false;
-    }
-
-    if (ea_gated_by_ea_form && (inst & (1u << 14)) == 0) {
-        return false;
-    }
-
-    uint32_t ea_mode = (inst >> 8) & 0x3fu;
-    return ((ea_mode >> 3) & 7u) == 6u;
-}
-
-uint32_t dsp56k_jit_helper_inst_length(uint32_t inst)
-{
-    /* Long-immediate ALU: 00000001 01000000 1100dxyz
-     * matches inst == 0x0140C0?? with (inst & 0xFFFFF0) == 0x0140C0. */
-    if ((inst & 0xFFFFF0u) == 0x0140C0u) {
-        return 2;
-    }
-
-    /* Parmove with calc_ea mode 6 — the second word is the
-     * 24-bit absolute address / immediate literal read from
-     * pram[pc+1]. */
-    if (inst >= 0x100000u && parmove_has_mode6_ea(inst)) {
-        return 2;
-    }
-
-    /* move X:(Rn + xxxx) <-> R ("0000101001110RRR1WDDDDDD"). The
-     * 24-bit offset xxxx is fetched from pram[pc+1]. Fixed bits
-     * are 23-11 (13 bits) + bit 7: mask 0xFFF880, match 0x0A7080
-     * (computed from the opcode bit pattern). No corresponding
-     * Y-long variant exists in the opcode table. */
-    if ((inst & 0xFFF880u) == 0x0A7080u) {
-        return 2;
-    }
-
-    return 1;
-}
-
-bool dsp56k_jit_helper_is_terminator(void *fn)
-{
-    /* Any handler that can change dsp->pc independently of
-     * cur_inst_len (branches, calls, returns) OR can set loop_rep
-     * (REP) OR can install DO-loop state (DO/DOR) OR is the illegal
-     * / wait / stop / reset handler ends the block. */
-    emu_func_t f = (emu_func_t)fn;
-    return f == emu_jmp_imm   || f == emu_jmp_ea   ||
-           f == emu_jsr_imm   || f == emu_jsr_ea   ||
-           f == emu_jcc_imm   || f == emu_jcc_ea   ||
-           f == emu_jscc_imm  || f == emu_jscc_ea  ||
-           f == emu_bra_imm   || f == emu_bra_long ||
-           f == emu_bsr_imm   || f == emu_bsr_long ||
-           f == emu_bcc_imm   || f == emu_bcc_long ||
-           f == emu_brclr_pp  || f == emu_brclr_reg ||
-           f == emu_brset_pp  || f == emu_brset_reg ||
-           f == emu_jclr_ea   || f == emu_jclr_aa   ||
-           f == emu_jclr_pp   || f == emu_jclr_reg  ||
-           f == emu_jset_ea   || f == emu_jset_aa   ||
-           f == emu_jset_pp   || f == emu_jset_reg  ||
-           f == emu_jsclr_ea  || f == emu_jsclr_aa  ||
-           f == emu_jsclr_pp  || f == emu_jsclr_reg ||
-           f == emu_jsset_ea  || f == emu_jsset_aa  ||
-           f == emu_jsset_pp  || f == emu_jsset_reg ||
-           f == emu_rts       || f == emu_rti       ||
-           f == emu_rep_imm   || f == emu_rep_ea    ||
-           f == emu_rep_aa    || f == emu_rep_reg   ||
-           f == emu_do_imm    || f == emu_do_ea     ||
-           f == emu_do_aa     || f == emu_do_reg    ||
-           f == emu_dor_imm   || f == emu_dor_reg   ||
-           f == emu_enddo     ||
-           f == emu_illegal   || f == emu_undefined ||
-           f == emu_stop      || f == emu_wait      ||
-           f == emu_reset;
-}
-
-/*
- * Phase 4 shims for JIT parmove inlining.
- *
- * emu_pm_read_accu24 and emu_calc_ea are file-static
- * in dsp_emu.c.inc. Expose trivial wrappers so the JIT's emitted
- * ARM64 code can BLR them directly on slow paths (non-linear Mn,
- * modes 5-7 with cycle penalties, limit-bit computation).
- *
- * dsp56k_read_memory and dsp56k_write_memory are already non-static
- * and are called directly from JIT code — no shim needed.
- */
-int dsp56k_jit_helper_pm_read_accu24(dsp_core_t *dsp, int numreg, uint32_t *dest)
-{
-    return emu_pm_read_accu24(dsp, numreg, dest);
-}
-
-emu_func_t dsp56k_jit_helper_lookup_alu(uint32_t inst)
-{
-    /* Returns opcodes_alu[inst & 0xff] — the ALU kernel selected
-     * by a parmove-bearing instruction. Returns NULL for the
-     * emu_undefined entries so the JIT can bail on those. */
-    emu_func_t f = opcodes_alu[inst & 0xff];
-    if (f == emu_undefined) {
-        return NULL;
-    }
-    return f;
-}
-
-/* Identifies the 'pure move' ALU entry (opcodes_alu[0] == emu_move),
- * which is a no-op on the A/B accumulator — the parmove JIT can
- * skip the BLR in this case to save a call. */
-bool dsp56k_jit_helper_alu_is_move(emu_func_t fn)
-{
-    return fn == emu_move;
-}
-
-/*
- * emu_pm_4x shim — the long-accu l:ea dual-word memory parmove.
- * Complex enough (8-case numreg decode for register pair layout,
- * limit-bit aware accu reads, dual x:/y: reads/writes) that the
- * Phase 4 JIT calls this as a whole BLR rather than inlining.
- * The helper runs the full fetch + ALU + write sequence identical
- * to emu_pm_4x's interpreter path, so cur_inst_len / instr_cycle /
- * SR.L updates all stay bit-exact.
- */
-void dsp56k_jit_helper_pm_4x(dsp_core_t *dsp)
-{
-    emu_pm_4x(dsp);
-}
-
-int dsp56k_jit_helper_calc_ea(dsp_core_t *dsp, uint32_t ea_mode, uint32_t *dst_addr)
-{
-    return emu_calc_ea(dsp, ea_mode, dst_addr);
-}
-
-/*
- * Phase 2 shim — wraps dsp_rnd56 for the JIT's MPYR / MACR path.
- *
- * The JIT keeps the 56-bit accumulator as a sign-extended 64-bit
- * value in a single X-register; dsp_rnd56 works on the three-word
- * split form. We unpack, call dsp_rnd56 (which reads SR.S0/S1 at
- * runtime to pick the rounding mode), repack, and sign-extend back
- * to 64 bits.
- *
- * dsp_rnd56 internally calls dsp_add56 but discards the returned
- * SR flag bits, so there's no stray SR mutation from this path.
- */
-uint64_t dsp56k_jit_helper_rnd56(dsp_core_t *dsp, uint64_t packed)
-{
-    uint32_t d[3];
-    d[0] = (packed >> 48) & 0xff;
-    d[1] = (packed >> 24) & 0xffffff;
-    d[2] = packed & 0xffffff;
-    dsp_rnd56(dsp, d);
-    uint64_t r = ((uint64_t)d[0] << 48) |
-                 ((uint64_t)d[1] << 24) |
-                 (uint64_t)d[2];
-    /* Sign-extend from bit 55 to keep the 64-bit convention. */
-    return (uint64_t)(((int64_t)(r << 8)) >> 8);
-}
-
-/* ============================================================== *
- * Phase 5 shims — stack helpers + CF / long-imm classifiers.
- *
- * dsp_stack_push / dsp_stack_pop are file-static, so expose them
- * via trivial wrappers that the JIT's inline CF emitters BLR for
- * the subroutine-call / return ops.
- *
- * Round 2 inlined emu_calc_cc directly at translate time (the
- * 16-case cc-code switch maps each case to a 2-7-insn bitfield
- * extract), so there is no longer a dsp56k_jit_helper_calc_cc shim.
- *
- * dsp56k_jit_helper_classify_cf maps an emu_func_t handler pointer
- * to a DSP56K_JIT_CF_* tag so the JIT can decide which inline emitter
- * to use without direct access to the static emu_* symbols. Any
- * handler not covered returns DSP56K_JIT_CF_NONE and the JIT falls
- * back to the plain BLR path — zero regression.
- * ============================================================== */
-
-void dsp56k_jit_helper_stack_push(dsp_core_t *dsp, uint32_t newpc,
-                               uint32_t newsr)
-{
-    dsp_stack_push(dsp, newpc, newsr, 0);
-}
-
-void dsp56k_jit_helper_stack_pop(dsp_core_t *dsp, uint32_t *newpc,
-                              uint32_t *newsr)
-{
-    dsp_stack_pop(dsp, newpc, newsr);
-}
-
-/*
- * Fallback-handler classifier. Mirrors dsp56k_jit_helper_classify_cf
- * but for the non-inlined tail of nonparallel_opcodes — used by
- * the JIT's BLR-fallback path to increment a per-handler counter
- * (printed as part of XEMU_DSP_JIT_STATS) so the "next op to
- * inline" decision is data-driven. Returns DSP56K_JIT_FB_OTHER for
- * handlers the JIT doesn't recognise in its fallback bucket.
- */
-int dsp56k_jit_helper_classify_bit_manip(void *fn)
-{
-    emu_func_t f = (emu_func_t)fn;
-    /* (op_kind << 2) | source_kind; see dsp56k_jit_arm64.h. */
-    if (f == emu_bset_aa)  return (0 << 2) | 0;
-    if (f == emu_bset_ea)  return (0 << 2) | 1;
-    if (f == emu_bset_pp)  return (0 << 2) | 2;
-    if (f == emu_bset_reg) return (0 << 2) | 3;
-    if (f == emu_bclr_aa)  return (1 << 2) | 0;
-    if (f == emu_bclr_ea)  return (1 << 2) | 1;
-    if (f == emu_bclr_pp)  return (1 << 2) | 2;
-    if (f == emu_bclr_reg) return (1 << 2) | 3;
-    if (f == emu_bchg_aa)  return (2 << 2) | 0;
-    if (f == emu_bchg_ea)  return (2 << 2) | 1;
-    if (f == emu_bchg_pp)  return (2 << 2) | 2;
-    if (f == emu_bchg_reg) return (2 << 2) | 3;
-    if (f == emu_btst_aa)  return (3 << 2) | 0;
-    if (f == emu_btst_ea)  return (3 << 2) | 1;
-    if (f == emu_btst_pp)  return (3 << 2) | 2;
-    if (f == emu_btst_reg) return (3 << 2) | 3;
-    return -1;
-}
-
-int dsp56k_jit_helper_classify_fallback(void *fn)
-{
-    emu_func_t f = (emu_func_t)fn;
-    /* Single-opcode handlers. */
-    if (f == emu_movep_1)    return DSP56K_JIT_FB_MOVEP_1;
-    if (f == emu_movep_23)   return DSP56K_JIT_FB_MOVEP_23;
-    if (f == emu_movep_x_qq) return DSP56K_JIT_FB_MOVEP_X_QQ;
-    if (f == emu_div)        return DSP56K_JIT_FB_DIV;
-    if (f == emu_norm)       return DSP56K_JIT_FB_NORM;
-    if (f == emu_stop)       return DSP56K_JIT_FB_STOP;
-    if (f == emu_wait)       return DSP56K_JIT_FB_WAIT;
-    if (f == emu_reset)      return DSP56K_JIT_FB_RESET;
-    if (f == emu_nop)        return DSP56K_JIT_FB_NOP;
-    if (f == emu_illegal)    return DSP56K_JIT_FB_ILLEGAL;
-    if (f == emu_undefined)  return DSP56K_JIT_FB_UNDEFINED;
-
-    /* Bucketed handler groups. */
-    if (dsp56k_jit_helper_classify_bit_manip(fn) >= 0) {
-        return DSP56K_JIT_FB_BIT_MANIP;
-    }
-    if (f == emu_add_imm || f == emu_sub_imm ||
-        f == emu_cmp_imm || f == emu_and_imm) {
-        return DSP56K_JIT_FB_SHORT_IMM_ALU;
-    }
-    if (f == emu_asl_imm || f == emu_asr_imm || f == emu_lsl_imm) {
-        return DSP56K_JIT_FB_SHIFT_IMM;
-    }
-    if (f == emu_inc || f == emu_dec) {
-        return DSP56K_JIT_FB_INC_DEC;
-    }
-    if (f == emu_cmpu)  return DSP56K_JIT_FB_CMPU;
-    if (f == emu_mpyi)  return DSP56K_JIT_FB_MPYI;
-    if (f == emu_move_x_long ||
-        f == emu_move_x_imm  || f == emu_move_y_imm) {
-        return DSP56K_JIT_FB_MOVE_EXTENDED;
-    }
-
-    return DSP56K_JIT_FB_OTHER;
-}
-
-const char *dsp56k_jit_helper_fallback_name(int kind)
-{
-    switch (kind) {
-    case DSP56K_JIT_FB_OTHER:          return "other";
-    case DSP56K_JIT_FB_MOVEP_1:        return "movep_1";
-    case DSP56K_JIT_FB_MOVEP_23:       return "movep_23";
-    case DSP56K_JIT_FB_MOVEP_X_QQ:     return "movep_x_qq";
-    case DSP56K_JIT_FB_DIV:            return "div";
-    case DSP56K_JIT_FB_NORM:           return "norm";
-    case DSP56K_JIT_FB_STOP:           return "stop";
-    case DSP56K_JIT_FB_WAIT:           return "wait";
-    case DSP56K_JIT_FB_RESET:          return "reset";
-    case DSP56K_JIT_FB_NOP:            return "nop";
-    case DSP56K_JIT_FB_ILLEGAL:        return "illegal";
-    case DSP56K_JIT_FB_UNDEFINED:      return "undefined";
-    case DSP56K_JIT_FB_BIT_MANIP:      return "bit_manip";
-    case DSP56K_JIT_FB_SHORT_IMM_ALU:  return "short_imm_alu";
-    case DSP56K_JIT_FB_SHIFT_IMM:      return "shift_imm";
-    case DSP56K_JIT_FB_INC_DEC:        return "inc_dec";
-    case DSP56K_JIT_FB_CMPU:           return "cmpu";
-    case DSP56K_JIT_FB_MPYI:           return "mpyi";
-    case DSP56K_JIT_FB_MOVE_EXTENDED:  return "move_extended";
-    default:                        return "?";
-    }
-}
-
-/*
- * Compact accessor for the static registers_tcc[] table. Packs the
- * (src, dest) reg indices for a given 4-bit tcc inst field into a
- * single u32: low 8 = src, next 8 = dest. Returns 0xFFFF (both
- * regs = 0xff) for illegal / NULL entries. Called from the JIT's
- * translate-time emit_cf_tcc_op with the inst[6:3] field.
- */
-uint32_t dsp56k_jit_helper_tcc_regs(uint32_t field)
-{
-    field &= 0xf;
-    int src  = registers_tcc[field][0];
-    int dest = registers_tcc[field][1];
-    return (uint32_t)(src & 0xff) | ((uint32_t)(dest & 0xff) << 8);
-}
-
-/*
- * Accessor for the static registers_mask[] table. Returns the bit
- * width of register `numreg` (0 for NULL slots, 24 for data regs,
- * 16 for R/N/M/L, 8 for A2/B2, 16 for SR/OMR). Used by the JIT's
- * movec_imm emitter to decide whether the immediate needs masking
- * before the store.
- */
-int dsp56k_jit_helper_reg_mask_bits(int numreg)
-{
-    if (numreg < 0 || numreg >= 64) {
-        return 0;
-    }
-    return registers_mask[numreg];
-}
-
-int dsp56k_jit_helper_classify_cf(void *fn)
-{
-    emu_func_t f = (emu_func_t)fn;
-    /* Immediate / absolute CF */
-    if (f == emu_jmp_imm)    return DSP56K_JIT_CF_JMP_IMM;
-    if (f == emu_jsr_imm)    return DSP56K_JIT_CF_JSR_IMM;
-    if (f == emu_rts)        return DSP56K_JIT_CF_RTS;
-    if (f == emu_rti)        return DSP56K_JIT_CF_RTI;
-    if (f == emu_bra_imm)    return DSP56K_JIT_CF_BRA_IMM;
-    if (f == emu_bra_long)   return DSP56K_JIT_CF_BRA_LONG;
-    if (f == emu_bsr_imm)    return DSP56K_JIT_CF_BSR_IMM;
-    if (f == emu_bsr_long)   return DSP56K_JIT_CF_BSR_LONG;
-    if (f == emu_jcc_imm)    return DSP56K_JIT_CF_JCC_IMM;
-    if (f == emu_jscc_imm)   return DSP56K_JIT_CF_JSCC_IMM;
-    if (f == emu_bcc_imm)    return DSP56K_JIT_CF_BCC_IMM;
-    if (f == emu_bcc_long)   return DSP56K_JIT_CF_BCC_LONG;
-    /* Loop ops */
-    if (f == emu_rep_imm)    return DSP56K_JIT_CF_REP_IMM;
-    if (f == emu_rep_aa)     return DSP56K_JIT_CF_REP_AA;
-    if (f == emu_rep_ea)     return DSP56K_JIT_CF_REP_EA;
-    if (f == emu_rep_reg)    return DSP56K_JIT_CF_REP_REG;
-    if (f == emu_do_imm)     return DSP56K_JIT_CF_DO_IMM;
-    if (f == emu_do_aa)      return DSP56K_JIT_CF_DO_AA;
-    if (f == emu_do_ea)      return DSP56K_JIT_CF_DO_EA;
-    if (f == emu_do_reg)     return DSP56K_JIT_CF_DO_REG;
-    if (f == emu_dor_imm)    return DSP56K_JIT_CF_DOR_IMM;
-    if (f == emu_dor_reg)    return DSP56K_JIT_CF_DOR_REG;
-    if (f == emu_enddo)      return DSP56K_JIT_CF_ENDDO;
-    if (f == emu_tcc)        return DSP56K_JIT_CF_TCC;
-    if (f == emu_movec_imm)  return DSP56K_JIT_CF_MOVEC_IMM;
-    if (f == emu_movec_reg)  return DSP56K_JIT_CF_MOVEC_REG;
-    if (f == emu_movec_aa)   return DSP56K_JIT_CF_MOVEC_AA;
-    if (f == emu_movec_ea)   return DSP56K_JIT_CF_MOVEC_EA;
-    if (f == emu_movep_0)    return DSP56K_JIT_CF_MOVEP_0;
-    if (f == emu_movep_1)    return DSP56K_JIT_CF_MOVEP_1;
-    if (f == emu_movep_23)   return DSP56K_JIT_CF_MOVEP_23;
-    if (f == emu_movep_x_qq) return DSP56K_JIT_CF_MOVEP_X_QQ;
-    if (f == emu_movem_aa)   return DSP56K_JIT_CF_MOVEM_AA;
-    if (f == emu_movem_ea)   return DSP56K_JIT_CF_MOVEM_EA;
-    if (f == emu_nop)        return DSP56K_JIT_CF_NOP;
-    if (f == emu_inc)        return DSP56K_JIT_CF_INC;
-    if (f == emu_dec)        return DSP56K_JIT_CF_DEC;
-    if (f == emu_add_imm)    return DSP56K_JIT_CF_ADD_IMM;
-    if (f == emu_sub_imm)    return DSP56K_JIT_CF_SUB_IMM;
-    if (f == emu_cmp_imm)    return DSP56K_JIT_CF_CMP_IMM;
-    if (f == emu_and_imm)    return DSP56K_JIT_CF_AND_IMM;
-    if (f == emu_move_x_long) return DSP56K_JIT_CF_MOVE_X_LONG;
-    if (f == emu_move_x_imm)  return DSP56K_JIT_CF_MOVE_X_IMM;
-    if (f == emu_move_y_imm)  return DSP56K_JIT_CF_MOVE_Y_IMM;
-    if (f == emu_asl_imm)    return DSP56K_JIT_CF_ASL_IMM;
-    if (f == emu_asr_imm)    return DSP56K_JIT_CF_ASR_IMM;
-    if (f == emu_lsl_imm)    return DSP56K_JIT_CF_LSL_IMM;
-    if (f == emu_cmpu)       return DSP56K_JIT_CF_CMPU;
-    /* Misc non-parallel (single-word, no branch). */
-    if (f == emu_andi)       return DSP56K_JIT_CF_ANDI;
-    if (f == emu_ori)        return DSP56K_JIT_CF_ORI;
-    if (f == emu_lua)        return DSP56K_JIT_CF_LUA;
-    if (f == emu_lua_rel)    return DSP56K_JIT_CF_LUA_REL;
-    /* Effective-address CF (Rn-based target) */
-    if (f == emu_jmp_ea)     return DSP56K_JIT_CF_JMP_EA;
-    if (f == emu_jsr_ea)     return DSP56K_JIT_CF_JSR_EA;
-    if (f == emu_jcc_ea)     return DSP56K_JIT_CF_JCC_EA;
-    if (f == emu_jscc_ea)    return DSP56K_JIT_CF_JSCC_EA;
-    /* Bit-test absolute (jclr / jset family) */
-    if (f == emu_jclr_aa)    return DSP56K_JIT_CF_JCLR_AA;
-    if (f == emu_jclr_ea)    return DSP56K_JIT_CF_JCLR_EA;
-    if (f == emu_jclr_pp)    return DSP56K_JIT_CF_JCLR_PP;
-    if (f == emu_jclr_reg)   return DSP56K_JIT_CF_JCLR_REG;
-    if (f == emu_jset_aa)    return DSP56K_JIT_CF_JSET_AA;
-    if (f == emu_jset_ea)    return DSP56K_JIT_CF_JSET_EA;
-    if (f == emu_jset_pp)    return DSP56K_JIT_CF_JSET_PP;
-    if (f == emu_jset_reg)   return DSP56K_JIT_CF_JSET_REG;
-    if (f == emu_jsclr_aa)   return DSP56K_JIT_CF_JSCLR_AA;
-    if (f == emu_jsclr_ea)   return DSP56K_JIT_CF_JSCLR_EA;
-    if (f == emu_jsclr_pp)   return DSP56K_JIT_CF_JSCLR_PP;
-    if (f == emu_jsclr_reg)  return DSP56K_JIT_CF_JSCLR_REG;
-    if (f == emu_jsset_aa)   return DSP56K_JIT_CF_JSSET_AA;
-    if (f == emu_jsset_ea)   return DSP56K_JIT_CF_JSSET_EA;
-    if (f == emu_jsset_pp)   return DSP56K_JIT_CF_JSSET_PP;
-    if (f == emu_jsset_reg)  return DSP56K_JIT_CF_JSSET_REG;
-    /* Bit-test PC-relative (brclr / brset — only _pp and _reg
-     * variants have interpreter handlers in the opcode table) */
-    if (f == emu_brclr_pp)   return DSP56K_JIT_CF_BRCLR_PP;
-    if (f == emu_brclr_reg)  return DSP56K_JIT_CF_BRCLR_REG;
-    if (f == emu_brset_pp)   return DSP56K_JIT_CF_BRSET_PP;
-    if (f == emu_brset_reg)  return DSP56K_JIT_CF_BRSET_REG;
-    return DSP56K_JIT_CF_NONE;
-}
-
-int dsp56k_jit_helper_classify_long_imm(void *fn)
-{
-    emu_func_t f = (emu_func_t)fn;
-    if (f == emu_add_long) return DSP56K_JIT_LI_ADD;
-    if (f == emu_sub_long) return DSP56K_JIT_LI_SUB;
-    if (f == emu_cmp_long) return DSP56K_JIT_LI_CMP;
-    if (f == emu_and_long) return DSP56K_JIT_LI_AND;
-    if (f == emu_or_long)  return DSP56K_JIT_LI_OR;
-    return DSP56K_JIT_LI_NONE;
-}
-
-#endif  /* DSP56K_JIT_SUPPORTED */

@@ -3,6 +3,7 @@
  *
  * Copyright (c) 2015 espes
  * Copyright (c) 2020-2021 Matt Borgerson
+ * Copyright (c) 2026 Will Bonnett
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -100,35 +101,6 @@ static void scratch_circular_copy(
     }
 }
 
-/*
- * A transfer that lies in plain DSP RAM (most of them) is indexed directly
- * instead of making a backend call per word.
- */
-static uint32_t *dma_span(DSPDMAState *s, int space, uint32_t addr,
-                          uint32_t count)
-{
-    return s->mem_span ? s->mem_span(s->mem_opaque, space, addr, count) : NULL;
-}
-
-/*
- * A run of words with no span still goes out through the backend. The DMA
- * descriptor chain in particular sits in P RAM, which never has a span
- * (writes there must mark the JIT's dirty bitmap), so a block header costs
- * seven backend calls; ask the backend for the whole run in one call when
- * it offers the batch hook.
- */
-static void dma_mem_read_run(DSPDMAState *s, int space, uint32_t addr,
-                             uint32_t *out, uint32_t count)
-{
-    if (s->mem_read_run) {
-        s->mem_read_run(s->mem_opaque, space, addr, out, count);
-        return;
-    }
-    for (uint32_t i = 0; i < count; i++) {
-        out[i] = s->mem_read(s->mem_opaque, space, addr + i);
-    }
-}
-
 static void dsp_dma_run(DSPDMAState *s)
 {
     if (!(s->control & DMA_CONTROL_RUNNING)
@@ -141,36 +113,28 @@ static void dsp_dma_run(DSPDMAState *s)
         uint32_t block_addr = 0;
         int block_space = DSP_SPACE_X;
 
-        if (addr < 0x1800) {
-            assert(addr+6 < 0x1800);
+        if (addr + 6 < 0x1800) {
             block_space = DSP_SPACE_X;
             block_addr = addr;
-        } else if (addr >= 0x1800 && addr < 0x2000) { //?
-            assert(addr+6 < 0x2000);
+        } else if (addr >= 0x1800 && addr + 6 < 0x2000) {
             block_space = DSP_SPACE_Y;
             block_addr = addr - 0x1800;
-        } else if (addr >= 0x2800 && addr < 0x3800) { //?
-            assert(addr+6 < 0x3800);
+        } else if (addr >= 0x2800 && addr + 6 < 0x3800) {
             block_space = DSP_SPACE_P;
             block_addr = addr - 0x2800;
         } else {
-            assert(!"Dsp dma space address out of range");
+            s->eol = true;
+            break;
         }
 
-        const uint32_t *blk = dma_span(s, block_space, block_addr, 7);
-        uint32_t hdr[7];
-        if (!blk) {
-            dma_mem_read_run(s, block_space, block_addr, hdr, ARRAY_SIZE(hdr));
-            blk = hdr;
-        }
-        uint32_t next_block = blk[0];
-        uint32_t control = blk[1];
-        uint32_t count = blk[2];
+        uint32_t next_block = s->mem_read(s->mem_opaque, block_space, block_addr);
+        uint32_t control = s->mem_read(s->mem_opaque, block_space, block_addr+1);
+        uint32_t count = s->mem_read(s->mem_opaque, block_space, block_addr+2);
 
-        uint32_t dsp_offset = blk[3];
-        uint32_t scratch_offset = blk[4];
-        uint32_t scratch_base = blk[5];
-        uint32_t scratch_size = blk[6]+1;
+        uint32_t dsp_offset = s->mem_read(s->mem_opaque, block_space, block_addr+3);
+        uint32_t scratch_offset = s->mem_read(s->mem_opaque, block_space, block_addr+4);
+        uint32_t scratch_base = s->mem_read(s->mem_opaque, block_space, block_addr+5);
+        uint32_t scratch_size = s->mem_read(s->mem_opaque, block_space, block_addr+6)+1;
 
         s->next_block = next_block;
         if (s->next_block & NODE_POINTER_EOL) {
@@ -188,13 +152,12 @@ static void dsp_dma_run(DSPDMAState *s)
         bool     unk13                   = (control >> 13) & 1;
         // uint32_t dsp_step                = (control >> 14) & 0x3FF; // FIXME
 
-        /* Check for unhandled control settings */
-        assert(unk2 == 0x0);
-        assert(unk13 == false);
-
         /* Decode count for interleaved mode */
         uint32_t channel_count = (count & 0xF) + 1;
         uint32_t block_count = count >> 4;
+        uint32_t total_items = dsp_interleave ? (block_count * channel_count) : count;
+        (void)unk2;
+        (void)unk13;
 
         unsigned int item_size = 4;
         uint32_t item_mask = 0xffffffff;
@@ -220,150 +183,83 @@ static void dsp_dma_run(DSPDMAState *s)
             break;
         }
 
-        /*
-         * The DSP56300 Bit-14 aperture is a zero-generator/bit bucket:
-         * neither host data nor guest writes may pass through it.
-         */
-        if ((dsp_offset & 0x4000) || dsp_offset >= 0x4000) {
-            if (buffer_offset_writeback) {
-                s->mem_write(s->mem_opaque, block_space, block_addr + 4,
-                             scratch_offset);
-            }
+        uint32_t item_align_mask = ~(item_size - 1);
+        uint32_t aligned_scratch_base = scratch_base & item_align_mask;
+        uint32_t aligned_scratch_offset = scratch_offset & item_align_mask;
+        uint32_t aligned_scratch_size = scratch_size & item_align_mask;
+        if (aligned_scratch_size < item_size) {
+            aligned_scratch_size = item_size;
+        }
+        size_t scratch_addr = aligned_scratch_base + aligned_scratch_offset;
+        uint32_t mem_address = 0;
+        int mem_space = DSP_SPACE_X;
+        bool is_zero_generator = ((dsp_offset & 0x4000) != 0 || dsp_offset >= 0x4000);
+
+        if (dsp_offset + total_items <= 0x1800) {
+            mem_space = DSP_SPACE_X;
+            mem_address = dsp_offset;
+        } else if (dsp_offset >= 0x1800 && dsp_offset + total_items <= 0x2000) {
+            mem_space = DSP_SPACE_Y;
+            mem_address = dsp_offset - 0x1800;
+        } else if (dsp_offset >= 0x2800 && dsp_offset + total_items <= 0x3800) {
+            mem_space = DSP_SPACE_P;
+            mem_address = dsp_offset - 0x2800;
+        } else if (is_zero_generator) {
+            mem_space = DSP_SPACE_X;
+            mem_address = dsp_offset;
+        } else {
             continue;
         }
 
-        if (buf_id == 0xE) {
-            const uint32_t item_align_mask = ~(item_size - 1);
-            scratch_base &= item_align_mask;
-            scratch_offset &= item_align_mask;
-            scratch_size &= item_align_mask;
-            if (scratch_size < item_size) {
-                scratch_size = item_size;
-            }
-        }
+        size_t transfer_size = total_items * item_size;
 
-        size_t scratch_addr = scratch_base + scratch_offset;
-        uint32_t mem_address = 0;
-        int mem_space = DSP_SPACE_X;
-
-        if (dsp_offset < 0x1800) {
-            assert(dsp_offset+count < 0x1800);
-            mem_space = DSP_SPACE_X;
-            mem_address = dsp_offset;
-        } else if (dsp_offset >= 0x1800 && dsp_offset < 0x2000) { //?
-            assert(dsp_offset+count < 0x2000);
-            mem_space = DSP_SPACE_Y;
-            mem_address = dsp_offset - 0x1800;
-        } else if (dsp_offset >= 0x2800 && dsp_offset < 0x3800) { //?
-            assert(dsp_offset+count < 0x3800);
-            mem_space = DSP_SPACE_P;
-            mem_address = dsp_offset - 0x2800;
-        } else {
-            fprintf(stderr, "Attempt to access %08x\n", dsp_offset);
-            assert(!"Dsp dma offset out of range");
-        }
-
-        size_t transfer_size = count * item_size;
-
-        /*
-         * Intermediate buffer, grown monotonically. Previously leaked on
-         * every growth because malloc replaced the old pointer without
-         * free. g_realloc handles both paths correctly and is a no-op
-         * when the request fits the current capacity.
-         */
         static uint8_t *scratch_buf = NULL;
-        static ssize_t scratch_buf_size = 0;
-        if ((ssize_t)(count * item_size) > scratch_buf_size) {
-            scratch_buf_size = count * item_size;
+        static size_t scratch_buf_size = 0;
+        if (transfer_size > scratch_buf_size) {
+            scratch_buf_size = MAX(transfer_size, (size_t)4096);
             scratch_buf = g_realloc(scratch_buf, scratch_buf_size);
         }
-        /*
-         * The copy loops below use a local copy of the pointer: with
-         * -fno-strict-aliasing every store through it may alias the
-         * static, which made the compiler reload it per element. Each
-         * loop is specialised on item_size for the same reason.
-         */
-        uint8_t *const buf = scratch_buf;
 
-        /*
-         * With a span (plain X/Y RAM) the loops index it directly: a 4-byte
-         * read is a memcpy and the rest vectorise. Without one (P-space,
-         * peripherals) every word takes the backend call, in the same
-         * order as before.
-         */
         if (direction) {
             if (dsp_interleave) {
                 // FIXME: Above xfer size calculation instead of
                 // overwriting here
                 transfer_size = block_count * item_size * channel_count;
-                const uint32_t *span = dma_span(s, mem_space, mem_address,
-                                                channel_count * block_count);
 
                 // Interleave samples
-                if (item_size == 4 && span && channel_count == 1) {
-                    memcpy(buf, span, block_count * 4);
-                } else if (item_size == 2 && span) {
-                    uint16_t *restrict dst = (uint16_t *)buf;
-                    for (int i = 0; i < block_count; i++) {
-                        for (int ch = 0; ch < channel_count; ch++) {
-                            dst[i * channel_count + ch] =
-                                span[ch * block_count + i] >> 8;
+                for (int i = 0; i < block_count; i++) {
+                    for (int ch = 0; ch < channel_count; ch++) {
+                        uint32_t v = is_zero_generator ? 0 : s->mem_read(s->mem_opaque,
+                            mem_space, mem_address+ch*block_count+i);
+                        switch(item_size) {
+                        case 2:
+                            *(uint16_t*)(scratch_buf + i*2*channel_count + ch*2) = v >> 8;
+                            break;
+                        case 4:
+                            *(uint32_t*)(scratch_buf + i*4*channel_count + ch*4) = v;
+                            break;
+                        default:
+                            assert(!"Invalid dsp dma item size for interleaved samples");
+                            break;
                         }
                     }
-                } else if (item_size == 4 && span) {
-                    uint32_t *restrict dst = (uint32_t *)buf;
-                    for (int i = 0; i < block_count; i++) {
-                        for (int ch = 0; ch < channel_count; ch++) {
-                            dst[i * channel_count + ch] =
-                                span[ch * block_count + i];
-                        }
-                    }
-                } else if (item_size == 2) {
-                    for (int i = 0; i < block_count; i++) {
-                        for (int ch = 0; ch < channel_count; ch++) {
-                            uint32_t v = s->mem_read(s->mem_opaque, mem_space,
-                                                     mem_address +
-                                                     ch*block_count+i);
-                            *(uint16_t*)(buf + i*2*channel_count + ch*2) = v >> 8;
-                        }
-                    }
-                } else if (item_size == 4) {
-                    for (int i = 0; i < block_count; i++) {
-                        for (int ch = 0; ch < channel_count; ch++) {
-                            uint32_t v = s->mem_read(s->mem_opaque, mem_space,
-                                                     mem_address +
-                                                     ch*block_count+i);
-                            *(uint32_t*)(buf + i*4*channel_count + ch*4) = v;
-                        }
-                    }
-                } else if (block_count > 0) {
-                    assert(!"Invalid dsp dma item size for interleaved samples");
                 }
             } else {
-                const uint32_t *span = dma_span(s, mem_space, mem_address,
-                                                count);
-                if (item_size == 4 && span) {
-                    memcpy(buf, span, count * 4);
-                } else if (item_size == 2 && span) {
-                    uint16_t *restrict dst = (uint16_t *)buf;
-                    for (int i = 0; i < count; i++) {
-                        dst[i] = span[i] >> 8;
+                for (int i = 0; i < count; i++) {
+                    uint32_t v = is_zero_generator ? 0 : s->mem_read(s->mem_opaque, mem_space, mem_address+i);
+                    switch(item_size) {
+                    case 2:
+                        *(uint16_t*)(scratch_buf + i*2) = v >> 8;
+                        break;
+                    case 4:
+                        *(uint32_t*)(scratch_buf + i*4) = v;
+                        break;
+                    default:
+                        assert(!"Invalid dsp dma item size");
+                        break;
                     }
-                } else if (item_size == 2) {
-                    for (int i = 0; i < count; i++) {
-                        uint32_t v = s->mem_read(s->mem_opaque, mem_space,
-                                                 mem_address + i);
-                        *(uint16_t*)(buf + i*2) = v >> 8;
-                    }
-                } else if (item_size == 4) {
-                    for (int i = 0; i < count; i++) {
-                        uint32_t v = s->mem_read(s->mem_opaque, mem_space,
-                                                 mem_address + i);
-                        *(uint32_t*)(buf + i*4) = v;
-                    }
-                } else if (count > 0) {
-                    assert(!"Invalid dsp dma item size");
                 }
+
             }
 
             /* FIXME: Move to function; then reuse for both directions */
@@ -375,7 +271,7 @@ static void dsp_dma_run(DSPDMAState *s)
                 s->fifo_rw(s->rw_opaque, scratch_buf, buf_id, transfer_size, 1);
                 break;
             case 0xE:
-                scratch_circular_copy(s, scratch_base, &scratch_offset, scratch_size, transfer_size, scratch_buf, 1);
+                scratch_circular_copy(s, aligned_scratch_base, &aligned_scratch_offset, aligned_scratch_size, transfer_size, scratch_buf, 1);
                 break;
             case 0xF:
                 s->scratch_rw(s->rw_opaque, scratch_buf, scratch_addr, transfer_size, 1);
@@ -389,7 +285,7 @@ static void dsp_dma_run(DSPDMAState *s)
             assert(!dsp_interleave);
 
             if (buf_id == 0xe) {
-                scratch_circular_copy(s, scratch_base, &scratch_offset, scratch_size, transfer_size, scratch_buf, 0);
+                scratch_circular_copy(s, aligned_scratch_base, &aligned_scratch_offset, aligned_scratch_size, transfer_size, scratch_buf, 0);
             } else if (buf_id == 0xf) {
                 s->scratch_rw(s->rw_opaque, scratch_buf, scratch_addr, transfer_size, 0);
             } else {
@@ -397,38 +293,29 @@ static void dsp_dma_run(DSPDMAState *s)
                 assert(!"Unhandled dsp dma buffer");
             }
 
-            /* P-space targets have no span: every word still goes
-             * through mem_write, which invalidates JIT blocks. */
-            uint32_t *span = dma_span(s, mem_space, mem_address, count);
-            if (item_size == 4 && span) {
-                const uint32_t *restrict src = (const uint32_t *)buf;
-                uint32_t *restrict dst = span;
+            if (!is_zero_generator) {
                 for (int i = 0; i < count; i++) {
-                    dst[i] = src[i] & item_mask;
+                    uint32_t v;
+                    switch(item_size) {
+                    case 2:
+                        v = *(uint16_t*)(scratch_buf + i*2) << 8;
+                        break;
+                    case 4:
+                        v = (*(uint32_t*)(scratch_buf + i*4)) & item_mask;
+                        break;
+                    default:
+                        v = 0;
+                        assert(!"Invalid dsp dma item size");
+                        break;
+                    }
+
+                    s->mem_write(s->mem_opaque, mem_space, mem_address+i, v);
                 }
-            } else if (item_size == 2 && span) {
-                const uint16_t *restrict src = (const uint16_t *)buf;
-                uint32_t *restrict dst = span;
-                for (int i = 0; i < count; i++) {
-                    dst[i] = (uint32_t)src[i] << 8;
-                }
-            } else if (item_size == 2) {
-                for (int i = 0; i < count; i++) {
-                    uint32_t v = *(uint16_t*)(buf + i*2) << 8;
-                    s->mem_write(s->mem_opaque, mem_space, mem_address + i, v);
-                }
-            } else if (item_size == 4) {
-                for (int i = 0; i < count; i++) {
-                    uint32_t v = (*(uint32_t*)(buf + i*4)) & item_mask;
-                    s->mem_write(s->mem_opaque, mem_space, mem_address + i, v);
-                }
-            } else if (count > 0) {
-                assert(!"Invalid dsp dma item size");
             }
         }
 
         if (buffer_offset_writeback) {
-            s->mem_write(s->mem_opaque, block_space, block_addr+4, scratch_offset);
+            s->mem_write(s->mem_opaque, block_space, block_addr+4, aligned_scratch_offset);
         }
 
     }

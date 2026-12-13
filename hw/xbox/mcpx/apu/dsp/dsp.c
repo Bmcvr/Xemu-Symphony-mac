@@ -3,6 +3,7 @@
  *
  * Copyright (c) 2015 espes
  * Copyright (c) 2020-2025 Matt Borgerson
+ * Copyright (c) 2026 Will Bonnett
  *
  * Adapted from Hatari DSP M56001 emulation
  * (C) 2001-2008 ARAnyM developer team
@@ -24,11 +25,14 @@
  */
 
 #include "qemu/osdep.h"
-#include "dsp_internal.h"
+#include "qemu/bswap.h"
+#include "dsp_dma.h"
+#include "dsp.h"
 #include "interp/dsp_cpu.h"
-#include "interp/dsp56k_jit_arm64.h"
+#include "interp/dsp_cpu_regs.h"
 #include "trace.h"
 #include "ui/xemu-settings.h"
+#include "symphony_ep_rom.h"
 
 /* Defines */
 #define BITMASK(x) ((1 << (x)) - 1)
@@ -43,18 +47,60 @@ static int g_gp_frame_count = 0;
  * Shared peripheral I/O helpers, used by both backends via callbacks.
  */
 
-uint32_t read_peripheral(DSPState *dsp, uint32_t address)
+static uint32_t read_peripheral(DSPState *dsp, uint32_t address)
 {
     uint32_t v = 0xababa;
     switch (address) {
     case 0xFFFFB3:
         v = 0; // core->num_inst; // ??
         break;
-    case 0xFFFFC5:
-        v = dsp->interrupts;
-        if (dsp->dma.eol) {
-            v |= INTERRUPT_DMA_EOL;
+    case DSP_REG_PERIPH_HCR: /* 0xFFFFC2 */
+        v = dsp->hcr;
+        break;
+    case DSP_REG_PERIPH_HSR: /* 0xFFFFC3 */
+        v = dsp->hsr;
+        break;
+    case DSP_REG_PERIPH_HPCR: /* 0xFFFFC4 */
+        v = dsp->hpcr;
+        break;
+    case DSP_REG_PERIPH_HBAR: /* 0xFFFFC5 */
+        v = (dsp->hbar & ~0x86) | (dsp->interrupts & 0x06) | (dsp->dma.eol ? INTERRUPT_DMA_EOL : 0);
+        if (dsp->c_core) {
+            dsp_core_t *core = dsp->c_core;
+            uint32_t now_cyc = core->cycle_count;
+            uint32_t delta_cyc = (now_cyc >= core->last_hbar_poll_cycle)
+                                     ? (now_cyc - core->last_hbar_poll_cycle)
+                                     : 0;
+            if ((v & 0x86) == 0 && (dsp->interrupts & 0x0F) == 0 &&
+                !dsp->dma.eol &&
+                core->pc == core->last_hbar_poll_pc &&
+                core->mem_write_gen == core->last_hbar_write_gen &&
+                delta_cyc > 0 && delta_cyc <= 64 &&
+                dsp_dma_read(&dsp->dma, DMA_CONTROL) == 0) {
+                dsp->hbar_idle_polls++;
+                if (dsp->hbar_idle_polls >= 16) {
+                    dsp_set_halt_requested(dsp, true);
+                    dsp->hbar_idle_polls = 0;
+                }
+            } else {
+                dsp->hbar_idle_polls = 0;
+            }
+            core->last_hbar_poll_pc = core->pc;
+            core->last_hbar_poll_cycle = now_cyc;
+            core->last_hbar_write_gen = core->mem_write_gen;
         }
+        break;
+    case DSP_REG_PERIPH_HORX: /* 0xFFFFC6 */
+        v = dsp->horx;
+        dsp->hsr &= ~DSP_HSR_HRDF;
+        dsp->hbar_idle_polls = 0;
+        break;
+    case DSP_REG_PERIPH_HOTX: /* 0xFFFFC7 */
+        v = dsp->hotx;
+        break;
+    case DSP_REG_PERIPH_HDDR: /* 0xFFFFC8 */
+    case DSP_REG_PERIPH_HDR:  /* 0xFFFFC9 */
+        v = 0;
         break;
     case 0xFFFFD4:
         v = dsp_dma_read(&dsp->dma, DMA_NEXT_BLOCK);
@@ -64,9 +110,24 @@ uint32_t read_peripheral(DSPState *dsp, uint32_t address)
         break;
     case 0xFFFFD6:
         v = dsp_dma_read(&dsp->dma, DMA_CONTROL);
+        if (v != 0) {
+            dsp->hbar_idle_polls = 0;
+        }
         break;
     case 0xFFFFD7:
         v = dsp_dma_read(&dsp->dma, DMA_CONFIGURATION);
+        break;
+    /* DSP56300 Triple Timer registers ($FFFFE0 - $FFFFEF) */
+    case 0xFFFFE3: /* TCR0 */
+    case 0xFFFFE7: /* TCR1 */
+    case 0xFFFFEB: /* TCR2 */
+        v = (uint32_t)(dsp_get_cycle_count(dsp) & 0x00FFFFFF);
+        break;
+    case 0xFFFFE0 ... 0xFFFFE2: /* TCSR0, TLR0, TCPR0 */
+    case 0xFFFFE4 ... 0xFFFFE6: /* TCSR1, TLR1, TCPR1 */
+    case 0xFFFFE8 ... 0xFFFFEA: /* TCSR2, TLR2, TCPR2 */
+    case 0xFFFFEC ... 0xFFFFEF: /* Reserved timer registers */
+        v = 0;
         break;
     }
 
@@ -74,19 +135,35 @@ uint32_t read_peripheral(DSPState *dsp, uint32_t address)
     return v;
 }
 
-void write_peripheral(DSPState *dsp, uint32_t address, uint32_t value)
+static void write_peripheral(DSPState *dsp, uint32_t address, uint32_t value)
 {
+    dsp->hbar_idle_polls = 0;
+
     switch (address) {
-    case 0xFFFFC4:
-        if (value & 1) {
+    case DSP_REG_PERIPH_HCR: /* 0xFFFFC2 */
+        dsp->hcr = value & 0x00FFFFFF;
+        break;
+    case DSP_REG_PERIPH_HPCR: /* 0xFFFFC4 */
+        dsp->hpcr = value;
+        if (dsp->is_gp && (value & 1)) {
             dsp_set_halt_requested(dsp, true);
         }
         break;
-    case 0xFFFFC5:
+    case DSP_REG_PERIPH_HBAR: /* 0xFFFFC5 */
+        dsp->hbar = value;
         dsp->interrupts &= ~value;
         if (value & INTERRUPT_DMA_EOL) {
             dsp->dma.eol = false;
         }
+        break;
+    case DSP_REG_PERIPH_HOTX: /* 0xFFFFC7 */
+        dsp->hotx = value & 0x00FFFFFF;
+        dsp->hsr &= ~DSP_HSR_HTDE;
+        /* Host side automatically receives data, re-enabling transmit buffer empty */
+        dsp->hsr |= DSP_HSR_HTDE;
+        break;
+    case DSP_REG_PERIPH_HDDR: /* 0xFFFFC8 */
+    case DSP_REG_PERIPH_HDR:  /* 0xFFFFC9 */
         break;
     case 0xFFFFD4:
         dsp_dma_write(&dsp->dma, DMA_NEXT_BLOCK, value);
@@ -100,33 +177,60 @@ void write_peripheral(DSPState *dsp, uint32_t address, uint32_t value)
     case 0xFFFFD7:
         dsp_dma_write(&dsp->dma, DMA_CONFIGURATION, value);
         break;
+    case 0xFFFFE0 ... 0xFFFFEF:
+        /* Triple Timer registers: safely absorb timer control/load register writes */
+        break;
     }
 
     trace_dsp_write_peripheral(address, value);
 }
 
-void dsp_start_frame_impl(DSPState *dsp)
+static uint32_t c_dma_mem_read(void *opaque, int space, uint32_t addr)
 {
-    dsp->interrupts |= INTERRUPT_START_FRAME;
+    return dsp56k_read_memory((dsp_core_t *)opaque, space, addr);
 }
 
-/*
- * Engine selection. The C interpreter engine embeds its own inline
- * basic-block JIT on Apple Silicon (interp/dsp56k_jit_arm64.c,
- * audio.dsp_jit.enabled) for both the GP and the EP; when that is
- * supported and enabled it is this fork's preferred engine and takes
- * precedence over the dsp56300-subproject JIT engine
- * (audio.use_dsp_jit).
- *
- * The opt-in LLVM backend (interp/dsp56k_jit_llvm.c, -Ddsp_llvm_jit) takes
- * no precedence: it wraps the interpreter and is slower than the dsp56300
- * JIT, so it runs only in the C engine, chosen below when
- * audio.use_dsp_jit is off, and with audio.dsp_jit.enabled set.
- */
-static bool dsp_want_external_jit_engine(void)
+static void c_dma_mem_write(void *opaque, int space, uint32_t addr,
+                            uint32_t value)
 {
-    /* The external dsp56300 JIT is not part of the Symphony C core. */
-    return false;
+    dsp56k_write_memory((dsp_core_t *)opaque, space, addr, value);
+}
+
+static uint32_t c_read_peripheral(dsp_core_t *core, uint32_t address)
+{
+    return read_peripheral((DSPState *)core->opaque, address);
+}
+
+static void c_write_peripheral(dsp_core_t *core, uint32_t address,
+                               uint32_t value)
+{
+    write_peripheral((DSPState *)core->opaque, address, value);
+}
+
+static void dsp_start_frame_impl(DSPState *dsp)
+{
+    dsp->hbar_idle_polls = 0;
+    dsp->interrupts |= INTERRUPT_START_FRAME;
+    dsp->hsr |= DSP_HSR_HRDF;
+    if (dsp->hcr & DSP_HCR_HRIE) {
+        dsp->interrupts |= (1 << 2);
+    }
+    if (dsp->hcr & DSP_HCR_HCIE) {
+        dsp->interrupts |= (1 << 3);
+    }
+}
+
+void dsp_host_write_horx(DSPState *dsp, uint32_t value)
+{
+    dsp->hbar_idle_polls = 0;
+    dsp->horx = value & 0x00FFFFFF;
+    dsp->hsr |= DSP_HSR_HRDF;
+}
+
+uint32_t dsp_host_read_hotx(DSPState *dsp)
+{
+    dsp->hsr |= DSP_HSR_HTDE;
+    return dsp->hotx;
 }
 
 DSPState *dsp_init(void *rw_opaque, dsp_scratch_rw_func scratch_rw,
@@ -140,11 +244,29 @@ DSPState *dsp_init(void *rw_opaque, dsp_scratch_rw_func scratch_rw,
     dsp->dma.scratch_rw = scratch_rw;
     dsp->dma.fifo_rw = fifo_rw;
 
-    if (dsp_want_external_jit_engine()) {
-        dsp_jit_init(dsp);
-    } else {
-        dsp_c_init(dsp);
+    dsp_core_t *core = g_new0(dsp_core_t, 1);
+    core->opaque = dsp;
+    core->is_gp = is_gp;
+    core->read_peripheral = c_read_peripheral;
+    core->write_peripheral = c_write_peripheral;
+
+    dsp->c_core = core;
+
+    dsp->dma.mem_opaque = core;
+    dsp->dma.mem_read = c_dma_mem_read;
+    dsp->dma.mem_write = c_dma_mem_write;
+
+    /* Ensure the interpreter's opcode decoder tables are initialized.
+     * dsp56k_reset_cpu populates the static nonparallel_matches[] array
+     * on first call. */
+    dsp56k_reset_cpu(core);
+
+    for (int i = 0; i < DSP_PRAM_SIZE; i++) {
+        core->pram[i] = 0x00CACACA;
     }
+    memset(core->xram, 0, DSP_XRAM_SIZE * sizeof(uint32_t));
+    memset(core->yram, 0, DSP_YRAM_SIZE * sizeof(uint32_t));
+    dsp_invalidate_opcache(dsp);
 
     dsp_reset(dsp);
 
@@ -153,52 +275,195 @@ DSPState *dsp_init(void *rw_opaque, dsp_scratch_rw_func scratch_rw,
 
 void dsp_destroy(DSPState *dsp)
 {
-    dsp->ops->finalize(dsp);
+    g_free(dsp->c_core);
+    dsp->c_core = NULL;
     g_free(dsp);
 }
 
 void dsp_reset(DSPState *dsp)
 {
-    dsp->ops->reset(dsp);
+    dsp->hcr = 0;
+    dsp->hsr = DSP_HSR_HTDE;
+    dsp->hpcr = 0;
+    dsp->hbar = 0x80;
+    dsp->horx = 0;
+    dsp->hotx = 0;
+    dsp->interrupts = 0;
+    dsp->save_cycles = 0;
+    dsp->hbar_idle_polls = 0;
+    dsp56k_reset_cpu(dsp->c_core);
 }
 
 void dsp_step(DSPState *dsp)
 {
-    dsp->ops->step(dsp);
+    dsp56k_execute_instruction(dsp->c_core);
 }
 
 void dsp_run(DSPState *dsp, int cycles)
 {
-    dsp->ops->run(dsp, cycles);
+    dsp_core_t *core = dsp->c_core;
+
+    core->is_idle = false;
+    dsp->save_cycles += cycles;
+
+    if (dsp->save_cycles <= 0) {
+        return;
+    }
+
+    while (dsp->save_cycles > 0) {
+        dsp56k_execute_instruction(core);
+        dsp->save_cycles -= core->instr_cycle;
+        core->cycle_count += core->instr_cycle;
+
+        if (core->is_idle) {
+            dsp->save_cycles = 0;
+            break;
+        }
+    }
 }
 
-/*
- * One frame's run, from a cycle count the caller zeroed: until the program
- * writes frame-complete ($FFFFC4 bit 0), or, in real time, until bound
- * cycles. A core that never writes it (a program bug, a WAIT/STOP idle
- * loop, a Dolby EP handshake) used to spin here for good, holding the APU
- * lock (upstream #2901); cut off, it resumes at its next frame. Returns
- * whether it halted. Not realtime: one slice a frame, as before.
- *
- * A core that halts mid-slice keeps the rest of the slice for its next
- * frame, so one that halts in under a slice frame after frame banks the
- * difference without limit, and the first slice of a frame that then never
- * halts would run all of it. The bank is capped at the bound; a normal
- * frame never carries more than about two slices.
- */
-bool dsp_run_frame(DSPState *dsp, uint32_t bound, bool realtime)
+bool dsp_bootstrap_ep_firmware(DSPState *dsp)
 {
-    dsp->ops->cap_budget(dsp, bound);
-    do {
-        dsp_run(dsp, 1000);
-    } while (!dsp_get_halt_requested(dsp) && realtime &&
-             dsp_get_cycle_count(dsp) < bound);
-    return dsp_get_halt_requested(dsp);
+    if (getenv("XEMU_NO_BYOF") != NULL || !g_config.audio.dolby_digital_ac3) {
+        goto fallback_builtin;
+    }
+
+    FILE *f = NULL;
+    const char *found_path = NULL;
+
+    if (g_config.sys.files.ep_rom_path && g_config.sys.files.ep_rom_path[0] != '\0') {
+        f = fopen(g_config.sys.files.ep_rom_path, "rb");
+        if (f) {
+            found_path = g_config.sys.files.ep_rom_path;
+        } else {
+            fprintf(stderr, "[APU EP] Warning: Failed to open configured EP ROM at '%s'\n",
+                    g_config.sys.files.ep_rom_path);
+        }
+    }
+
+    if (!f) {
+        const char *candidates[] = {
+            "./dolby_ep.bin",
+            "./tools/dolby_ep.bin",
+            "../tools/dolby_ep.bin",
+            NULL
+        };
+
+        for (int i = 0; candidates[i] != NULL; i++) {
+            f = fopen(candidates[i], "rb");
+            if (f) {
+                found_path = candidates[i];
+                break;
+            }
+        }
+    }
+
+    if (!f) {
+        goto fallback_builtin;
+    }
+
+    fseek(f, 0, SEEK_END);
+    long file_size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+
+    if (file_size <= 0) {
+        fprintf(stderr, "[APU EP] Warning: %s is empty, falling back to built-in Symphony EP\n", found_path);
+        fclose(f);
+        f = NULL;
+        goto fallback_builtin;
+    }
+
+    size_t total_words = file_size / 4;
+    if (total_words != 7264) {
+        fprintf(stderr, "[APU EP] Warning: %s has unexpected size (%zu words, expected 7264 for authentic Dolby Digital 5.1 AC-3 BYOL), falling back to built-in Symphony EP\n",
+                found_path, total_words);
+        fclose(f);
+        f = NULL;
+        goto fallback_builtin;
+    }
+
+    uint32_t *buf = g_malloc(total_words * sizeof(uint32_t));
+    if (fread(buf, sizeof(uint32_t), total_words, f) != total_words) {
+        fprintf(stderr, "[APU EP] Warning: Failed reading %s, falling back to built-in Symphony EP\n", found_path);
+        g_free(buf);
+        fclose(f);
+        f = NULL;
+        goto fallback_builtin;
+    }
+    fclose(f);
+
+    size_t idx = 0;
+
+    /* Segment 1: 0x0000 (0xC8 words) */
+    for (size_t i = 0; i < 0xC8 && idx < total_words; i++, idx++) {
+        uint32_t word = le32_to_cpu(buf[idx]);
+        dsp_write_memory(dsp, 'P', 0x0000 + i, word & 0x00FFFFFF);
+    }
+
+    /* Segment 2: 0x0180 (0x180 words) */
+    for (size_t i = 0; i < 0x180 && idx < total_words; i++, idx++) {
+        uint32_t word = le32_to_cpu(buf[idx]);
+        dsp_write_memory(dsp, 'P', 0x0180 + i, word & 0x00FFFFFF);
+    }
+
+    /* Segment 3: 0x0300 (remainder, 6680 words) */
+    for (size_t i = 0; idx < total_words; i++, idx++) {
+        uint32_t word = le32_to_cpu(buf[idx]);
+        dsp_write_memory(dsp, 'P', 0x0300 + i, word & 0x00FFFFFF);
+    }
+
+    dsp_invalidate_opcache(dsp);
+    g_free(buf);
+
+    fprintf(stderr, "[APU EP] Loaded external Dolby Digital 5.1 (AC-3) BYOL firmware (%zu words)\n",
+            total_words);
+    return true;
+
+fallback_builtin:
+    static bool notice_logged = false;
+    if (!notice_logged) {
+        fprintf(stderr,
+                "[APU EP] Notice: Loading built-in Symphony EP micro-kernel (%d words)\n",
+                SYMPHONY_EP_ROM_WORDS);
+        notice_logged = true;
+    }
+
+    /* Segment 1: 0x0000 (0xC8 = 200 words) */
+    for (size_t i = 0; i < SYMPHONY_EP_SEG1_WORDS; i++) {
+        dsp_write_memory(dsp, 'P', 0x0000 + i, symphony_ep_seg1[i] & 0x00FFFFFF);
+    }
+
+    /* Segment 2: 0x0180 (0x180 = 384 words) */
+    for (size_t i = 0; i < SYMPHONY_EP_SEG2_WORDS; i++) {
+        dsp_write_memory(dsp, 'P', 0x0180 + i, symphony_ep_seg2[i] & 0x00FFFFFF);
+    }
+
+    /* Safety guard: fill P:0x0300..0x0304 with rts (0x00000C) */
+    for (size_t i = 0; i < 5; i++) {
+        dsp_write_memory(dsp, 'P', 0x0300 + i, 0x00000C);
+    }
+
+    dsp_invalidate_opcache(dsp);
+    return true;
 }
 
 void dsp_bootstrap(DSPState *dsp)
 {
-    dsp->ops->bootstrap(dsp);
+    if (!dsp->is_gp) {
+        dsp_bootstrap_ep_firmware(dsp);
+    } else {
+        dsp_core_t *core = dsp->c_core;
+
+        // scratch memory is dma'd in to pram by the bootrom
+        dsp->dma.scratch_rw(dsp->dma.rw_opaque, (uint8_t *)core->pram, 0, 0x800 * 4,
+                            false);
+        for (int i = 0; i < 0x800; i++) {
+            if (core->pram[i] & 0xff000000) {
+                core->pram[i] &= 0x00ffffff;
+            }
+        }
+        memset(core->predecode_table, 0, sizeof(core->predecode_table));
+    }
 }
 
 void dsp_start_frame(DSPState *dsp)
@@ -206,97 +471,156 @@ void dsp_start_frame(DSPState *dsp)
     if (dsp->is_gp) {
         g_gp_frame_count++;
     }
-    dsp->ops->start_frame(dsp);
+    dsp_start_frame_impl(dsp);
 }
 
 uint32_t dsp_read_memory(DSPState *dsp, char space, uint32_t address)
 {
-    return dsp->ops->read_memory(dsp, space, address);
+    int space_id;
+
+    switch (space) {
+    case 'X':
+        space_id = DSP_SPACE_X;
+        break;
+    case 'Y':
+        space_id = DSP_SPACE_Y;
+        break;
+    case 'P':
+        space_id = DSP_SPACE_P;
+        break;
+    default:
+        assert(!"Invalid dsp space when reading from memory");
+        return 0;
+    }
+
+    return dsp56k_read_memory(dsp->c_core, space_id, address);
 }
 
 void dsp_write_memory(DSPState *dsp, char space, uint32_t address,
                       uint32_t value)
 {
-    dsp->ops->write_memory(dsp, space, address, value);
-}
+    int space_id;
 
-bool dsp_write_mixbuffer_bulk(DSPState *dsp, const uint32_t *data,
-                              size_t n_words)
-{
-    /* Each engine's DMA span hook maps the window to its array */
-    uint32_t *dst = dsp->dma.mem_span ?
-        dsp->dma.mem_span(dsp->dma.mem_opaque, DSP_SPACE_X,
-                          DSP_MIXBUFFER_BASE, n_words) : NULL;
-    if (!dst) {
-        return false;
+    switch (space) {
+    case 'X':
+        space_id = DSP_SPACE_X;
+        break;
+    case 'Y':
+        space_id = DSP_SPACE_Y;
+        break;
+    case 'P':
+        space_id = DSP_SPACE_P;
+        break;
+    default:
+        assert(!"Invalid dsp space when writing to memory");
+        return;
     }
-    memcpy(dst, data, n_words * sizeof(uint32_t));
-    return true;
+
+    dsp56k_write_memory(dsp->c_core, space_id, address, value);
 }
 
 bool dsp_get_halt_requested(DSPState *dsp)
 {
-    return dsp->ops->get_halt_requested(dsp);
+    return dsp->c_core->is_idle;
 }
 
 void dsp_set_halt_requested(DSPState *dsp, bool idle)
 {
-    dsp->ops->set_halt_requested(dsp, idle);
+    dsp->c_core->is_idle = idle;
 }
 
 uint32_t dsp_get_cycle_count(DSPState *dsp)
 {
-    return dsp->ops->get_cycle_count(dsp);
+    return dsp->c_core->cycle_count;
 }
 
 void dsp_set_cycle_count(DSPState *dsp, uint32_t count)
 {
-    dsp->ops->set_cycle_count(dsp, count);
+    dsp->c_core->cycle_count = count;
+}
+
+uint32_t dsp_get_pc(DSPState *dsp)
+{
+    return dsp->c_core->pc;
 }
 
 void dsp_invalidate_opcache(DSPState *dsp)
 {
-    dsp->ops->invalidate_opcache(dsp);
-}
-
-void dsp_reset_jit_throttle(DSPState *dsp)
-{
-#if DSP56K_JIT_ANY_SUPPORTED
-    if (dsp->ops == &c_dsp_ops) {
-        dsp56k_jit_reset_throttle(dsp->backend);
-    }
-#endif
+    memset(dsp->c_core->predecode_table, 0, sizeof(dsp->c_core->predecode_table));
 }
 
 void dsp_sync_to_vm(DSPState *dsp)
 {
-    dsp->ops->sync_to_vm(dsp);
+    dsp_core_t *core = dsp->c_core;
+    DspCoreState *vm = &dsp->core;
+
+    vm->pc = core->pc;
+    vm->cycle_count = core->cycle_count;
+    vm->instr_cycle = core->instr_cycle;
+    vm->halt_requested = core->is_idle;
+    vm->is_gp = core->is_gp;
+    vm->loop_rep = core->loop_rep;
+    vm->pc_on_rep = core->pc_on_rep;
+    vm->cur_inst = core->cur_inst;
+    vm->cur_inst_len = core->cur_inst_len;
+
+    memcpy(vm->registers, core->registers, sizeof(vm->registers));
+    memcpy(vm->stack, core->stack, sizeof(vm->stack));
+    memcpy(vm->xram, core->xram, sizeof(vm->xram));
+    memcpy(vm->yram, core->yram, sizeof(vm->yram));
+    memcpy(vm->pram, core->pram, sizeof(vm->pram));
+    memcpy(vm->mixbuffer, core->mixbuffer, sizeof(vm->mixbuffer));
+    memcpy(vm->periph, core->periph, sizeof(vm->periph));
+
+    vm->interrupt_state = core->interrupt_state;
+    vm->interrupt_instr_fetch = core->interrupt_instr_fetch;
+    vm->interrupt_save_pc = core->interrupt_save_pc;
+    vm->interrupt_counter = core->interrupt_counter;
+    vm->interrupt_ipl_to_raise = core->interrupt_ipl_to_raise;
+    vm->interrupt_pipeline_count = core->interrupt_pipeline_count;
+    memcpy(vm->interrupt_ipl, core->interrupt_ipl, sizeof(core->interrupt_ipl));
+    memcpy(vm->interrupt_is_pending, core->interrupt_is_pending,
+           sizeof(core->interrupt_is_pending));
 }
 
 void dsp_sync_from_vm(DSPState *dsp)
 {
-    dsp->ops->sync_from_vm(dsp);
-}
+    dsp_core_t *core = dsp->c_core;
+    DspCoreState *vm = &dsp->core;
 
-void dsp_set_engine(DSPState *dsp, bool use_jit)
-{
-    /* External JIT backends are retired; every engine switch stays in
-     * the pure-C DSP core. */
-    use_jit = false;
+    core->pc = vm->pc;
+    core->cycle_count = vm->cycle_count;
+    core->instr_cycle = vm->instr_cycle;
+    core->is_idle = vm->halt_requested;
+    core->is_gp = vm->is_gp;
+    core->loop_rep = vm->loop_rep;
+    core->pc_on_rep = vm->pc_on_rep;
+    core->cur_inst = vm->cur_inst;
+    core->cur_inst_len = vm->cur_inst_len;
 
-    bool currently_jit = (dsp->ops == &jit_dsp_ops);
-    if (use_jit == currently_jit) {
-        return;
-    }
+    memcpy(core->registers, vm->registers, sizeof(vm->registers));
+    memcpy(core->stack, vm->stack, sizeof(vm->stack));
+    memcpy(core->xram, vm->xram, sizeof(vm->xram));
+    memcpy(core->yram, vm->yram, sizeof(vm->yram));
+    memcpy(core->pram, vm->pram, sizeof(vm->pram));
+    memcpy(core->mixbuffer, vm->mixbuffer, sizeof(vm->mixbuffer));
+    memcpy(core->periph, vm->periph, sizeof(vm->periph));
 
-    dsp_sync_to_vm(dsp);
-    dsp->ops->finalize(dsp);
+    core->interrupt_state = vm->interrupt_state;
+    core->interrupt_instr_fetch = vm->interrupt_instr_fetch;
+    core->interrupt_save_pc = vm->interrupt_save_pc;
+    core->interrupt_counter = vm->interrupt_counter;
+    core->interrupt_ipl_to_raise = vm->interrupt_ipl_to_raise;
+    core->interrupt_pipeline_count = vm->interrupt_pipeline_count;
+    memcpy(core->interrupt_ipl, vm->interrupt_ipl, sizeof(core->interrupt_ipl));
+    memcpy(core->interrupt_is_pending, vm->interrupt_is_pending,
+           sizeof(core->interrupt_is_pending));
 
-    if (use_jit) {
-        dsp_jit_init(dsp);
-    } else {
-        dsp_c_init(dsp);
-    }
+    dsp->hbar_idle_polls = 0;
+    core->last_hbar_poll_pc = 0xFFFFFFFF;
+    core->last_hbar_poll_cycle = 0;
+    core->mem_write_gen = 0;
+    core->last_hbar_write_gen = 0;
 
-    dsp_sync_from_vm(dsp);
+    memset(core->predecode_table, 0, sizeof(core->predecode_table));
 }

@@ -394,3 +394,4 @@ static inline void hle_bs775_stereo_downmix_subframe(const float in_6ch[32][6],
 }
 
 #endif /* HW_XBOX_MCPX_APU_DSP_HLE_BINAURAL_H */
+

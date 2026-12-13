@@ -4,6 +4,7 @@
  * Copyright (c) 2012 espes
  * Copyright (c) 2018-2019 Jannik Vogel
  * Copyright (c) 2019-2025 Matt Borgerson
+ * Copyright (c) 2026 Will Bonnett
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -20,196 +21,43 @@
  */
 
 #include "hw/xbox/mcpx/apu/apu_int.h"
-#include "system/physmem.h"
-#include "hw/xbox/mcpx/apu/xemu-audio-log.h"
 #include "adpcm.h"
-
-#if defined(__aarch64__) && defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
-
-/*
- * Accelerate.h transitively pulls in CarbonCore/Debugging.h which
- * `#define`s `DPRINTF(x)` as a single-argument macro, colliding with
- * apu_int.h's printf-style variadic `DPRINTF`. Save the APU macro, let
- * Accelerate clobber it, then restore.
- */
-#if defined(__APPLE__)
-#pragma push_macro("DPRINTF")
-#include <Accelerate/Accelerate.h>
-#pragma pop_macro("DPRINTF")
-#define XEMU_USE_VDSP 1
-#else
-#define XEMU_USE_VDSP 0
-#endif
-
-/* SSE2 mix kernels for Windows/Linux x86_64 builds — parity with the
- * vDSP (macOS) and NEON paths. SSE2 is baseline on x86_64. */
-#if !XEMU_USE_VDSP && (defined(__x86_64__) || defined(_M_X64))
-#include <emmintrin.h>
-#define XEMU_USE_SSE_MIX 1
-#else
-#define XEMU_USE_SSE_MIX 0
-#endif
-
-static inline void float_accumulate(float *dst, const float *src, int count)
-{
-#if XEMU_USE_VDSP
-    /* vDSP_vadd: dst[i] = src1[i] + src2[i]. Use in-place (src2 == dst). */
-    vDSP_vadd(src, 1, dst, 1, dst, 1, (vDSP_Length)count);
-#elif defined(__aarch64__) && defined(__ARM_NEON)
-    int i = 0;
-    for (; i + 4 <= count; i += 4) {
-        float32x4_t a = vld1q_f32(dst + i);
-        float32x4_t b = vld1q_f32(src + i);
-        vst1q_f32(dst + i, vaddq_f32(a, b));
-    }
-    for (; i < count; i++) {
-        dst[i] += src[i];
-    }
-#elif XEMU_USE_SSE_MIX
-    int i = 0;
-    for (; i + 4 <= count; i += 4) {
-        __m128 a = _mm_loadu_ps(dst + i);
-        __m128 b = _mm_loadu_ps(src + i);
-        _mm_storeu_ps(dst + i, _mm_add_ps(a, b));
-    }
-    for (; i < count; i++) {
-        dst[i] += src[i];
-    }
-#else
-    for (int i = 0; i < count; i++) {
-        dst[i] += src[i];
-    }
-#endif
-}
+#include "sge.h"
+#include "resample.h"
 
 static const struct {
     hwaddr top, current, next;
+    bool allow_3d;
 } voice_list_regs[] = {
-    { NV_PAPU_TVL2D, NV_PAPU_CVL2D, NV_PAPU_NVL2D }, // 2D
-    { NV_PAPU_TVL3D, NV_PAPU_CVL3D, NV_PAPU_NVL3D }, // 3D
-    { NV_PAPU_TVLMP, NV_PAPU_CVLMP, NV_PAPU_NVLMP }, // MP
+    { NV_PAPU_TVL2D, NV_PAPU_CVL2D, NV_PAPU_NVL2D, false }, // 2D
+    { NV_PAPU_TVL3D, NV_PAPU_CVL3D, NV_PAPU_NVL3D, true },  // 3D
+    { NV_PAPU_TVLMP, NV_PAPU_CVLMP, NV_PAPU_NVLMP, true },  // MP
 };
-
-static inline uint16_t ram_ldw(MCPXAPUState *d, hwaddr addr)
-{
-    if (__builtin_expect(addr + 2 <= d->ram_size, 1)) {
-        return lduw_le_p(&d->ram_ptr[addr]);
-    }
-    if (ram_oob_dropped(d)) {
-        return 0;
-    }
-    return lduw_le_phys(&address_space_memory, addr);
-}
-
-static inline uint8_t ram_ldb(MCPXAPUState *d, hwaddr addr)
-{
-    if (__builtin_expect(addr + 1 <= d->ram_size, 1)) {
-        return d->ram_ptr[addr];
-    }
-    if (ram_oob_dropped(d)) {
-        return 0;
-    }
-    return ldub_phys(&address_space_memory, addr);
-}
-
-/*
- * Storing straight into d->ram_ptr skips the address-space dispatch of
- * stl_le_phys()/stb_phys(), but it also skips their
- * invalidate_and_set_dirty(). xemu adds GPU dirty clients on system RAM
- * (DIRTY_MEMORY_NV2A / _NV2A_TEX, include/exec/ramlist.h) and the Xbox
- * is a UMA machine, so an APU write landing in a page the NV2A has
- * cached as a texture or vertex buffer must still flip those bits.
- * Setting them is cheaper than the full address-space dispatch, but it
- * is not free - see the cost note below.
- *
- * The mask is DIRTY_CLIENTS_NOCODE, matching invalidate_and_set_dirty():
- * that helper only sets the CODE bit because it has just invalidated
- * the TBs. Setting CODE here without invalidating would tell
- * notdirty_write() (accel/tcg/cputlb.c) that the page no longer needs
- * TB invalidation on the guest's next store to it, so a page holding
- * translated code could go on executing stale TBs. Leaving it clear
- * keeps that path exactly as it behaves today.
- *
- * The marking is not free and its cost here has never been measured:
- * physical_memory_set_dirty_range() takes an RCU read-side lock, and
- * this tree builds without CONFIG_MEMBARRIER, so smp_mb_placeholder()
- * (include/qemu/sys_membarrier.h) is a real smp_mb() - two full
- * barriers per call - plus up to four contended atomic bitmap ORs
- * (DIRTY_CLIENTS_NOCODE covers VGA, MIGRATION, NV2A, NV2A_TEX), paid
- * by the APU frame thread on every voice-register store.
- *
- * The marking is therefore a per-platform build choice, in the style of
- * the sub-page dirty gate (0aeb1998c3): off on Apple, the platform whose
- * audio path this fork tuned and whose shipped behaviour is the
- * unmarked store, and on elsewhere, where nothing was measured against
- * the skip and the upstream-equivalent semantics are the safer default.
- */
-static inline void ram_mark_dirty(MCPXAPUState *d, hwaddr addr, hwaddr size)
-{
-#ifndef __APPLE__
-    physical_memory_set_dirty_range(
-        memory_region_get_ram_addr(d->ram) + addr, size,
-        DIRTY_CLIENTS_NOCODE);
-#else
-    /*
-     * Except for the migration dirty log while it runs: migration and
-     * incremental checkpoint restores copy only the pages it names.
-     */
-    if (unlikely(global_dirty_tracking)) {
-        memory_region_set_client_dirty(d->ram, addr, size,
-                                       DIRTY_MEMORY_MIGRATION);
-    }
-#endif
-}
-
-static inline void ram_stl(MCPXAPUState *d, hwaddr addr, uint32_t val)
-{
-    if (__builtin_expect(addr + 4 <= d->ram_size, 1)) {
-        stl_le_p(&d->ram_ptr[addr], val);
-        ram_mark_dirty(d, addr, 4);
-    } else if (!ram_oob_dropped(d)) {
-        stl_le_phys(&address_space_memory, addr, val);
-    }
-}
-
-static inline void ram_stb(MCPXAPUState *d, hwaddr addr, uint8_t val)
-{
-    if (__builtin_expect(addr + 1 <= d->ram_size, 1)) {
-        d->ram_ptr[addr] = val;
-        ram_mark_dirty(d, addr, 1);
-    } else if (!ram_oob_dropped(d)) {
-        stb_phys(&address_space_memory, addr, val);
-    }
-}
 
 static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
                               int status)
 {
-    /*
-     * mcpx_apu_read / _write pair these register slots with
-     * qatomic_read / _set; match that contract so guest MMIO and the
-     * VP thread agree on the current notifier base even on weakly
-     * ordered hosts where a guest FENADDR write can otherwise race
-     * against an in-progress voice notify.
-     */
-    hwaddr notify_offset = qatomic_read(&d->regs[NV_PAPU_FENADDR]);
+    hwaddr notify_offset = d->regs[NV_PAPU_FENADDR];
     notify_offset += 16 * (MCPX_HW_NOTIFIER_BASE_OFFSET +
                            v * MCPX_HW_NOTIFIER_COUNT + notifier);
     notify_offset += 15; // Final byte is status, same for all notifiers
 
     // FIXME: Check notify enable
     // FIXME: Set NV1BA0_NOTIFICATION_STATUS_IN_PROGRESS when appropriate
-    ram_stb(d, notify_offset, status);
+    stb_phys(&address_space_memory, notify_offset, status);
 
     // FIXME: Refactor this out of here
     // FIXME: Actually provied current envelope state
-    ram_stb(d, notify_offset - 1, 1);
+    stb_phys(&address_space_memory, notify_offset - 1, 1);
 
     qatomic_or(&d->regs[NV_PAPU_ISTS],
               NV_PAPU_ISTS_FEVINTSTS | NV_PAPU_ISTS_FENINTSTS);
     d->set_irq = true;
+}
+
+static void voice_resample_reset(MCPXAPUVoiceFilter *filter)
+{
+    mcpx_voice_resampler_destroy(&filter->resampler);
 }
 
 static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
@@ -217,10 +65,8 @@ static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
     assert(v < MCPX_HW_MAX_VOICES);
     memset(&d->vp.filters[v].svf, 0, sizeof(d->vp.filters[v].svf));
     hrtf_filter_clear_history(&d->vp.filters[v].hrtf);
-    if (d->vp.filters[v].src.channels) {
-        linear_src_reset(&d->vp.filters[v].src,
-                         d->vp.filters[v].src.channels);
-    }
+    mcpx_apu_adpcm_cache_reset(&d->vp.filters[v].adpcm_cache);
+    voice_resample_reset(&d->vp.filters[v]);
 }
 
 static bool voice_should_mute(uint16_t v)
@@ -253,296 +99,33 @@ static float clampf(float v, float min, float max)
     }
 }
 
-static float g_attenuation_lut[4096];
-static float g_pitch_lut[65536];
-/*
- * LPF cutoff LUT. Indexed by the raw uint16 bits of the guest fc
- * field (signed interpretation). Collapses the per-voice-per-channel
- * double-precision pow(2, fc/4096) + clamp in voice_process to a
- * single 256 KiB load.
- */
-static float g_lpf_fc_lut[65536];
-/*
- * Envelope curve LUTs, indexed by normalized position [0, 1023]
- * representing s in [0, 1]. Both curves are smooth and well-behaved
- * over this domain; a 1024-entry table with plain floor-indexing
- * matches perceptual accuracy well below the voice-level 8-bit
- * quantization step.
- *  - g_env_decay_lut[i]   = exp(65536 * (1 - i/1023) * log(0.99988799))
- *                         = pow(0.99988799, 65536 * (1 - i/1023))
- *  - g_env_release_lut[i] = exp(-6.91 * (i / 1023))
- */
-#define ENV_LUT_SIZE 1024
-static float g_env_decay_lut[ENV_LUT_SIZE];
-static float g_env_release_lut[ENV_LUT_SIZE];
-static bool g_apu_luts_initialized = false;
-
-static void apu_init_luts(void)
-{
-    if (g_apu_luts_initialized) return;
-    for (int i = 0; i < 4096; i++) {
-        g_attenuation_lut[i] = powf(10.0f, i / (64.0f * -20.0f));
-    }
-    for (int i = 0; i < 65536; i++) {
-        int16_t signed_val = (int16_t)i;
-        float p = powf(2.0f, signed_val / 4096.0f);
-        g_pitch_lut[i] = 1.0f / p;
-        if (p < 0.003906f) p = 0.003906f;
-        else if (p > 1.0f) p = 1.0f;
-        g_lpf_fc_lut[i] = p;
-    }
-    const float g_decay_base_log = logf(0.99988799f);
-    for (int i = 0; i < ENV_LUT_SIZE; i++) {
-        float s = (float)i / (float)(ENV_LUT_SIZE - 1);
-        /* Decay shape: exp((1-s) * 65536 * log(0.99988799)) */
-        g_env_decay_lut[i] = expf((1.0f - s) * 65536.0f * g_decay_base_log);
-        /* Release shape: exp(-6.91 * s) */
-        g_env_release_lut[i] = expf(-6.91f * s);
-    }
-    g_apu_luts_initialized = true;
-}
-
-/*
- * Lookup helper with saturation and linear interpolation. Most
- * callers feed `s` already clamped to [0, 1], so the early-out
- * branches above were reliably taken on boundary samples and
- * reliably NOT taken in the middle — fine for branch predictors
- * but still a pair of compares + conditional returns. Clamping
- * `scaled` with fminf/fmaxf is branchless (single FMIN/FMAX on
- * AArch64) and produces the same result for in-range inputs while
- * giving lut[0] / lut[N-1] exactly at the boundaries. NaN inputs
- * fall through to idx = 0 after the min (IEEE min/max treat NaN
- * conservatively), matching the "saturate at boundary" spirit of
- * the previous branching form.
- */
-static inline float env_lut_lookup(const float *lut, float s)
-{
-    float scaled = fminf(fmaxf(s, 0.0f), 1.0f) *
-                   (float)(ENV_LUT_SIZE - 1);
-    int idx = (int)scaled;
-    /*
-     * `idx` is in [0, ENV_LUT_SIZE - 1] because scaled is clamped
-     * to [0, ENV_LUT_SIZE - 1] and truncating a non-negative float
-     * cannot round up. Guard `idx + 1` at the top boundary so the
-     * interpolation falls back to the last entry without reading
-     * out of bounds.
-     */
-    int next = idx + (idx < ENV_LUT_SIZE - 1);
-    float frac = scaled - (float)idx;
-    return lut[idx] + frac * (lut[next] - lut[idx]);
-}
+static float s_attenuation_table[4096];
 
 static float attenuate(uint16_t vol)
 {
-    vol &= 0xFFF;
-    return (vol == 0xFFF) ? 0.0f : g_attenuation_lut[vol];
-}
-
-/*
- * The per-voice stack snapshot is indexed by a raw guest handle
- * (NV_PAPU_FECV takes any 32-bit MMIO value and fe_method forwards it
- * to voice_set_mask before any bounds check, and the voice-list walk
- * feeds back a NEXT_VOICE_HANDLE read straight out of guest RAM), but
- * filters[] only has MCPX_HW_MAX_VOICES entries. Bound the index here;
- * the accessors below reject the handle before ever calling this, so
- * the NULL return is defence in depth.
- */
-static inline uint32_t *voice_snapshot(MCPXAPUState *d, uint16_t h)
-{
-    return __builtin_expect(h < MCPX_HW_MAX_VOICES, 1) ?
-               d->vp.filters[h].voice_buf : NULL;
-}
-
-/*
- * An out-of-range handle must not fall through to the ram_ldl /
- * ram_stl path: those address the voice table at
- * VPVADDR + h * NV_PAVS_SIZE, which for h up to 65535 is up to ~5 MiB
- * past the table, so a table near the top of RAM (or a bogus VPVADDR)
- * puts it past d->ram_size and into the address_space_* fallback.
- * That fallback calls prepare_mmio_access() (system/physmem.c), which
- * takes the BQL when the target turns out to be MMIO - and these
- * accessors run on the APU frame thread with
- * d->lock held, while gp_write()/ep_write() take d->lock with the BQL
- * already held (dsp/gp_ep.c). BQL-after-d->lock is the inverse order:
- * a hang, not a crash. So drop the access (reads return 0, writes are
- * discarded) and say so once per run - unlike DPRINTF this is actually
- * compiled in, and unlike an assert() (which QEMU keeps enabled: no
- * -DNDEBUG anywhere in the release build) it is not a
- * guest-triggerable abort.
- *
- * The same fallback stays reachable for an IN-range handle whose
- * snapshot is NULL if the guest points VPVADDR outside RAM. That is
- * pre-existing (main's ram_ldl/ram_stl already dispatch to
- * address_space_memory past d->ram_size) and is not touched here.
- */
-static bool voice_handle_oob(uint16_t h)
-{
-    if (__builtin_expect(h < MCPX_HW_MAX_VOICES, 1)) {
-        return false;
-    }
-    static bool warned;
-    if (!qatomic_xchg(&warned, true)) {
-        fprintf(stderr,
-                "mcpx apu: voice register access for out-of-range handle %u "
-                "(max %d) dropped (reported once per run)\n",
-                (unsigned)h, MCPX_HW_MAX_VOICES - 1);
-    }
-    return true;
-}
-
-/* Once-per-run report of a VP method dropped for a guest value that names no slot. */
-static void fe_dropped(bool *warned, uint32_t method, const char *what,
-                       uint32_t value)
-{
-    if (!qatomic_xchg(warned, true)) {
-        fprintf(stderr,
-                "mcpx apu: VP method 0x%x dropped: %s 0x%x out of range "
-                "(reported once per run)\n",
-                (unsigned)method, what, (unsigned)value);
-    }
-}
-
-/*
- * The voice a VP method names: VOICE_ON/RELEASE/OFF's handle field, FECV's
- * low 16 bits for VOICE_LOCK (as the FECV setters take it; a release past
- * the table goes to voice_unlock_all), FEAV's value for an inherited
- * VOICE_ON. Raw guest values, the 0xFFFF null handle included. What the
- * hardware does past its 256 voices is unknown: drop
- * the method, as voice_handle_oob drops a register access, rather than
- * reach the asserts in is_voice_locked / voice_lock_locked /
- * voice_reset_filters, ssl[] past its end, or (VOICE_OFF) a notifier up to
- * ~4 MiB past FENADDR. The report says whether the FE was trapped, since
- * methods still run (and overwrite FEDECPARAM) while it is.
- */
-static bool fe_voice_oob(MCPXAPUState *d, uint32_t method, uint32_t h)
-{
-    static bool warned;
-
-    if (__builtin_expect(h < MCPX_HW_MAX_VOICES, 1)) {
-        return false;
-    }
-    if (!qatomic_xchg(&warned, true)) {
-        uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
-        fprintf(stderr,
-                "mcpx apu: VP method 0x%x dropped: voice handle 0x%x out of "
-                "range (FE %s; reported once per run)\n",
-                (unsigned)method, (unsigned)h,
-                (fectl & NV_PAPU_FECTL_FEMETHMODE) ==
-                        NV_PAPU_FECTL_FEMETHMODE_TRAPPED ?
-                    "trapped" : "running");
-    }
-    return true;
-}
-
-/* The HRTF entry SET_HRIR/_X write or SET_VOICE_TAR_HRTF reads. */
-static bool fe_hrtf_entry_oob(uint32_t method, uint32_t entry)
-{
-    static bool warned;
-
-    if (__builtin_expect(entry < HRTF_ENTRY_COUNT, 1)) {
-        return false;
-    }
-    fe_dropped(&warned, method, "HRTF entry", entry);
-    return true;
-}
-
-/* A byte or halfword MMIO write inside a 4-byte-pitch method range. */
-static bool fe_misaligned(uint32_t method)
-{
-    static bool warned;
-
-    if (__builtin_expect(!(method & 3), 1)) {
-        return false;
-    }
-    fe_dropped(&warned, method, "method alignment", method & 3);
-    return true;
+    return s_attenuation_table[vol & 0xFFF];
 }
 
 static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
                                hwaddr offset, uint32_t mask)
 {
-    if (voice_handle_oob(voice_handle)) {
-        return 0;
-    }
-    uint32_t *buf = voice_snapshot(d, voice_handle);
-    if (buf) {
-        return (ldl_le_p(&buf[offset / 4]) & mask) >> ctz32(mask);
-    }
-    /*
-     * Guest may relocate the voice table via an MMIO write to
-     * NV_PAPU_VPVADDR while the VP thread is running (rare but
-     * observed on title transitions). mcpx_apu_read / _write use
-     * qatomic_* on this slot; match the contract here so the voice
-     * base is consistent across weakly-ordered CPUs.
-     */
-    hwaddr voice = qatomic_read(&d->regs[NV_PAPU_VPVADDR]) +
-                   voice_handle * NV_PAVS_SIZE;
-    return (ram_ldl(d, voice + offset) & mask) >> ctz32(mask);
-}
-
-/*
- * Read an entire 32-bit word out of the voice register block. Call
- * sites that extract multiple bit-ranges from the same word can use
- * this once and then bit-extract locally, amortizing the
- * voice_buf / ram_ldl fallback across all fields instead of paying
- * it per mask lookup (voice_get_mask above). Mirrors voice_get_mask's
- * fallback contract including the qatomic_read on VPVADDR.
- */
-static inline uint32_t voice_get_word(MCPXAPUState *d, uint16_t voice_handle,
-                                      hwaddr offset)
-{
-    if (voice_handle_oob(voice_handle)) {
-        return 0;
-    }
-    uint32_t *buf = voice_snapshot(d, voice_handle);
-    if (buf) {
-        return ldl_le_p(&buf[offset / 4]);
-    }
-    hwaddr voice = qatomic_read(&d->regs[NV_PAPU_VPVADDR]) +
-                   voice_handle * NV_PAVS_SIZE;
-    return ram_ldl(d, voice + offset);
-}
-
-static inline uint32_t extract_field(uint32_t word, uint32_t mask)
-{
-    return (word & mask) >> ctz32(mask);
+    hwaddr voice = d->regs[NV_PAPU_VPVADDR] + voice_handle * NV_PAVS_SIZE;
+    return (ldl_le_phys(&address_space_memory, voice + offset) & mask) >>
+           ctz32(mask);
 }
 
 static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
                            hwaddr offset, uint32_t mask, uint32_t val)
 {
-    if (voice_handle_oob(voice_handle)) {
-        return;
-    }
-    hwaddr voice = qatomic_read(&d->regs[NV_PAPU_VPVADDR]) +
-                   voice_handle * NV_PAVS_SIZE;
-    uint32_t *buf = voice_snapshot(d, voice_handle);
-    uint32_t old;
-    if (buf) {
-        old = ldl_le_p(&buf[offset / 4]);
-    } else {
-        old = ram_ldl(d, voice + offset);
-    }
-    uint32_t new_val = (old & ~mask) | ((val << ctz32(mask)) & mask);
-    if (new_val == old) {
-        /*
-         * Fast path: no bit changed, so the guest RAM word already
-         * holds the target value. Skip both writes (the stack-buf and
-         * the guest-RAM). voice_step_envelope and several fe_method
-         * paths hit this frequently when tick-count masks land on the
-         * same value they already had.
-         */
-        return;
-    }
-    if (buf) {
-        stl_le_p(&buf[offset / 4], new_val);
-    }
-    ram_stl(d, voice + offset, new_val);
+    hwaddr voice = d->regs[NV_PAPU_VPVADDR]
+                    + voice_handle * NV_PAVS_SIZE;
+    uint32_t v = ldl_le_phys(&address_space_memory, voice + offset) & ~mask;
+    stl_le_phys(&address_space_memory, voice + offset,
+                v | ((val << ctz32(mask)) & mask));
 }
 
-static void voice_off(MCPXAPUState *d, uint16_t v, XemuVoiceWhy why)
+static void voice_off(MCPXAPUState *d, uint16_t v)
 {
-    xemu_voice_log(d, v, XEMU_VOICE_STOP, why);
     voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                    NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 0);
 
@@ -557,36 +140,20 @@ static void voice_off(MCPXAPUState *d, uint16_t v, XemuVoiceWhy why)
     set_notify_status(d, v, notifier, NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
 }
 
-static void voice_lock_locked(MCPXAPUState *d, uint16_t v, bool lock)
+static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 {
     assert(v < MCPX_HW_MAX_VOICES);
+    qemu_mutex_lock(&d->lock);
 
     uint64_t mask = 1LL << (v % 64);
-    /* Stamped when the voice becomes locked: a re-lock doesn't restart it */
-    if (lock && !d->det.enabled &&
-        !(qatomic_read(&d->vp.voice_locked[v / 64]) & mask)) {
-        d->vp.lock_since_ns[v] = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    }
-    /*
-     * is_voice_locked() reads this word with qatomic_read; match the
-     * contract here so any future lock-free reader sees a coherent
-     * bitset instead of a plain RMW.
-     */
     if (lock) {
-        qatomic_or(&d->vp.voice_locked[v / 64], mask);
+        d->vp.voice_locked[v / 64] |= mask;
     } else {
-        qatomic_and(&d->vp.voice_locked[v / 64], ~mask);
+        d->vp.voice_locked[v / 64] &= ~mask;
     }
 
-    /*
-     * Only voice_work_dispatch waits for this, and only for an unlock;
-     * waking the frame thread otherwise (its pacing wait, or its park in
-     * deterministic mode) makes it take d->lock while the guest's next
-     * VP method in the same burst needs it.
-     */
-    if (!lock && d->vp.unlock_waiter) {
-        qemu_cond_signal(&d->cond);
-    }
+    qemu_cond_signal(&d->cond);
+    qemu_mutex_unlock(&d->lock);
 }
 
 static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
@@ -596,41 +163,21 @@ static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
     return (qatomic_read(&d->vp.voice_locked[v / 64]) & mask) != 0;
 }
 
-/*
- * VOICE_LOCK(0) while FECV names no voice. Guests lock a voice with
- * SET_CURRENT_VOICE(h), VOICE_LOCK(1) and release it with VOICE_LOCK(0)
- * (DirectSound, every voice update), and xemu keys each lock on FECV as
- * that method finds it. OutRun 2 (Japan) sends a VOICE_LOCK with FECV past
- * the voice table at a stage change: it aborted, and dropped it froze,
- * which fits a lost release (the voice it had locked stays locked, and the
- * frame thread waits for it: voice_work_dispatch). What the hardware does
- * is unknown; a release that names no voice is taken to end the locks the
- * guest holds, all of them.
- */
-static void voice_unlock_all(MCPXAPUState *d, uint32_t h)
+static inline float hrir_minifloat_to_float(uint8_t raw)
 {
-    static bool warned;
-    int held = 0;
-
-    for (int i = 0; i < ARRAY_SIZE(d->vp.voice_locked); i++) {
-        held += ctpop64(qatomic_xchg(&d->vp.voice_locked[i], 0));
-    }
-    if (!qatomic_xchg(&warned, true)) {
-        fprintf(stderr,
-                "mcpx apu: voice unlock with out-of-range handle 0x%x "
-                "released all %d voice locks (reported once per run)\n",
-                (unsigned)h, held);
-    }
-    if (held && d->vp.unlock_waiter) {
-        qemu_cond_signal(&d->cond);
-    }
+    uint32_t e = (raw >> 4) & 0x7u;
+    uint32_t m = raw & 0xFu;
+    uint32_t mag = e ? ((16u + m) << (e - 1u)) : m;
+    float f = (float)mag / 2048.0f;
+    return (raw & 0x80u) ? -f : f;
 }
 
 static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
-                               int8_t value)
+                               uint8_t value)
 {
     int entry = d->vp.hrtf.current_entry;
-    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
+    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] =
+        hrir_minifloat_to_float(value);
 }
 
 static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
@@ -641,62 +188,39 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
 
     //assert((d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) == 0);
 
-    /*
-     * mcpx_apu_read() reads d->regs[] lock-free via qatomic_read. All
-     * stores here must match the atomic contract so torn reads and
-     * compiler reorderings never expose partial state to the guest
-     * MMIO path.
-     */
-    qatomic_set(&d->regs[NV_PAPU_FEDECMETH], method);
-    qatomic_set(&d->regs[NV_PAPU_FEDECPARAM], argument);
+    d->regs[NV_PAPU_FEDECMETH] = method;
+    d->regs[NV_PAPU_FEDECPARAM] = argument;
     unsigned int selected_handle, list;
     switch (method) {
-    case NV1BA0_PIO_VOICE_LOCK: {
-        uint16_t v = qatomic_read(&d->regs[NV_PAPU_FECV]);
-        if (v >= MCPX_HW_MAX_VOICES && !(argument & 1)) {
-            voice_unlock_all(d, v);
-            break;
-        }
-        if (fe_voice_oob(d, method, v)) {
-            break;
-        }
-        if (!(argument & 1)) {
-            /* A release that names the voice: its locks work again */
-            d->vp.lock_suspect[v / 64] &= ~(1ULL << (v % 64));
-        }
-        voice_lock_locked(d, v, argument & 1);
+    case NV1BA0_PIO_VOICE_LOCK:
+        voice_lock(d, d->regs[NV_PAPU_FECV], argument & 1);
         break;
-    }
     case NV1BA0_PIO_SET_ANTECEDENT_VOICE:
-        qatomic_set(&d->regs[NV_PAPU_FEAV], argument);
+        d->regs[NV_PAPU_FEAV] = argument;
         break;
     case NV1BA0_PIO_VOICE_ON: {
         selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
         DPRINTF("VOICE %d ON\n", selected_handle);
 
-        uint32_t feav = qatomic_read(&d->regs[NV_PAPU_FEAV]);
-        list = GET_MASK(feav, NV_PAPU_FEAV_LST);
-        unsigned int antecedent_voice = GET_MASK(feav, NV_PAPU_FEAV_VALUE);
-        if (fe_voice_oob(d, method, selected_handle) ||
-            (list == NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT &&
-             fe_voice_oob(d, method, antecedent_voice))) {
-            break;
-        }
-
         bool locked = is_voice_locked(d, selected_handle);
         if (!locked) {
-            voice_lock_locked(d, selected_handle, true);
+            voice_lock(d, selected_handle, true);
         }
 
+        list = GET_MASK(d->regs[NV_PAPU_FEAV], NV_PAPU_FEAV_LST);
         if (list != NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT) {
             /* voice is added to the top of the selected list */
             unsigned int top_reg = voice_list_regs[list - 1].top;
             voice_set_mask(d, selected_handle, NV_PAVS_VOICE_TAR_PITCH_LINK,
                            NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
-                           qatomic_read(&d->regs[top_reg]));
-            qatomic_set(&d->regs[top_reg], selected_handle);
+                           d->regs[top_reg]);
+            d->regs[top_reg] = selected_handle;
         } else {
+            unsigned int antecedent_voice =
+                GET_MASK(d->regs[NV_PAPU_FEAV], NV_PAPU_FEAV_VALUE);
             /* voice is added after the antecedent voice */
+            assert(antecedent_voice != 0xFFFF);
+
             uint32_t next_handle = voice_get_mask(
                 d, antecedent_voice, NV_PAVS_VOICE_TAR_PITCH_LINK,
                 NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
@@ -759,27 +283,22 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         voice_reset_filters(d, selected_handle);
         voice_set_mask(d, selected_handle, NV_PAVS_VOICE_PAR_STATE,
                        NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
-        xemu_voice_log(d, selected_handle, XEMU_VOICE_START,
-                       XEMU_VOICE_WHY_NONE);
 
         if (!locked) {
-            voice_lock_locked(d, selected_handle, false);
+            voice_lock(d, selected_handle, false);
         }
 
         break;
     }
     case NV1BA0_PIO_VOICE_RELEASE: {
         selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
-        if (fe_voice_oob(d, method, selected_handle)) {
-            break;
-        }
 
         // FIXME: What if already in release? Restart envelope?
         // FIXME: Should release count ascend or descend?
 
         bool locked = is_voice_locked(d, selected_handle);
         if (!locked) {
-            voice_lock_locked(d, selected_handle, true);
+            voice_lock(d, selected_handle, true);
         }
 
         uint16_t rr;
@@ -798,31 +317,20 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         voice_set_mask(d, selected_handle, NV_PAVS_VOICE_PAR_STATE,
                        NV_PAVS_VOICE_PAR_STATE_EFCUR,
                        NV_PAVS_VOICE_PAR_STATE_EFCUR_RELEASE);
-        xemu_voice_log(d, selected_handle, XEMU_VOICE_RELEASE,
-                       XEMU_VOICE_WHY_NONE);
 
         if (!locked) {
-            voice_lock_locked(d, selected_handle, false);
+            voice_lock(d, selected_handle, false);
         }
 
         break;
     }
-    case NV1BA0_PIO_VOICE_OFF: {
-        uint16_t v = argument & NV1BA0_PIO_VOICE_OFF_HANDLE;
-        if (fe_voice_oob(d, method, v)) {
-            break;
-        }
-        voice_off(d, v, XEMU_VOICE_WHY_GUEST);
+    case NV1BA0_PIO_VOICE_OFF:
+        voice_off(d, argument & NV1BA0_PIO_VOICE_OFF_HANDLE);
         break;
-    }
     case NV1BA0_PIO_VOICE_PAUSE:
         voice_set_mask(d, argument & NV1BA0_PIO_VOICE_PAUSE_HANDLE,
                        NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_PAUSED,
                        (argument & NV1BA0_PIO_VOICE_PAUSE_ACTION) != 0);
-        xemu_voice_log(d, argument & NV1BA0_PIO_VOICE_PAUSE_HANDLE,
-                       (argument & NV1BA0_PIO_VOICE_PAUSE_ACTION) ?
-                       XEMU_VOICE_PAUSE : XEMU_VOICE_RESUME,
-                       XEMU_VOICE_WHY_NONE);
         break;
     case NV1BA0_PIO_SET_CURRENT_HRTF_ENTRY: {
         int handle = GET_MASK(argument, NV1BA0_PIO_SET_CURRENT_HRTF_ENTRY_HANDLE);
@@ -830,54 +338,47 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         break;
     }
     case NV1BA0_PIO_SET_CURRENT_VOICE:
-        qatomic_set(&d->regs[NV_PAPU_FECV], argument);
+        d->regs[NV_PAPU_FECV] = argument;
         break;
     case NV1BA0_PIO_SET_VOICE_CFG_VBIN:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_CFG_VBIN,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_CFG_VBIN,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_CFG_FMT:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_CFG_FMT,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_CFG_FMT,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_CFG_ENV0:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_CFG_ENV0,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_CFG_ENV0,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_CFG_ENVA:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_CFG_ENVA,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_CFG_ENVA,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_CFG_ENV1:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_CFG_ENV1,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_CFG_ENV1,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_CFG_ENVF:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_CFG_ENVF,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_CFG_ENVF,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_CFG_MISC:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_CFG_MISC,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_CFG_MISC,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_TAR_HRTF: {
         int handle = GET_MASK(argument, NV1BA0_PIO_SET_VOICE_TAR_HRTF_HANDLE);
-        /*
-         * FECV holds whatever 32-bit value the guest last wrote via
-         * NV1BA0_PIO_SET_CURRENT_VOICE. Read it unsigned: as an int,
-         * any value >= 0x80000000 is negative and still passes the
-         * `< MCPX_HW_MAX_3D_VOICES` test below, indexing filters[]
-         * with a negative subscript. Identical for in-range handles.
-         */
-        uint32_t current_voice = qatomic_read(&d->regs[NV_PAPU_FECV]);
+        int current_voice = d->regs[NV_PAPU_FECV];
         voice_set_mask(d, current_voice, NV_PAVS_VOICE_CFG_HRTF_TARGET,
                        NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE, handle);
         if (current_voice < MCPX_HW_MAX_3D_VOICES &&
-            handle != HRTF_NULL_HANDLE &&
-            !fe_hrtf_entry_oob(method, handle)) {
+            handle != HRTF_NULL_HANDLE) {
             // FIXME: Xbox software seems to reliably set voice HRTF handles
             // after updating filter parameters, however it may be possible to
             // update parameter targets for an active voice.
+            assert(handle < HRTF_ENTRY_COUNT);
             hrtf_filter_set_target_params(&d->vp.filters[current_voice].hrtf,
                                           d->vp.hrtf.entries[handle].hrir,
                                           d->vp.hrtf.entries[handle].itd);
@@ -885,59 +386,57 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         break;
     }
     case NV1BA0_PIO_SET_VOICE_TAR_VOLA:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_TAR_VOLA,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_TAR_VOLA,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_TAR_VOLB:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_TAR_VOLB,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_TAR_VOLB,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_TAR_VOLC:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_TAR_VOLC,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_TAR_VOLC,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_LFO_ENV:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_TAR_LFO_ENV,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_TAR_LFO_ENV,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_TAR_FCA:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_TAR_FCA,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_TAR_FCA,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_TAR_FCB:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_TAR_FCB,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_TAR_FCB,
                        0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_TAR_PITCH:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_TAR_PITCH_LINK,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_TAR_PITCH_LINK,
                        NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH,
                        (argument & NV1BA0_PIO_SET_VOICE_TAR_PITCH_STEP) >> 16);
         break;
     case NV1BA0_PIO_SET_VOICE_CFG_BUF_BASE:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_CUR_PSL_START,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_CUR_PSL_START,
                        NV_PAVS_VOICE_CUR_PSL_START_BA, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_CFG_BUF_LBO:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_CUR_PSH_SAMPLE,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_CUR_PSH_SAMPLE,
                        NV_PAVS_VOICE_CUR_PSH_SAMPLE_LBO, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_BUF_CBO:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_PAR_OFFSET,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_PAR_OFFSET,
                        NV_PAVS_VOICE_PAR_OFFSET_CBO, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_CFG_BUF_EBO:
-        voice_set_mask(d, qatomic_read(&d->regs[NV_PAPU_FECV]), NV_PAVS_VOICE_PAR_NEXT,
+        voice_set_mask(d, d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_PAR_NEXT,
                        NV_PAVS_VOICE_PAR_NEXT_EBO, argument);
         break;
     case NV1BA0_PIO_SET_HRIR ... NV1BA0_PIO_SET_HRIR_X - 1: {
-        if (fe_hrtf_entry_oob(method, d->vp.hrtf.current_entry)) {
-            break;
-        }
+        assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
         slot = (method - NV1BA0_PIO_SET_HRIR) / 4;
-        int8_t left0 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
-        int8_t right0 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
-        int8_t left1 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT1);
-        int8_t right1 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT1);
+        uint8_t left0 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
+        uint8_t right0 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
+        uint8_t left1 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT1);
+        uint8_t right1 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT1);
         int coeff_idx = slot * 2;
         set_hrir_coeff_tar(d, 0, coeff_idx, left0);
         set_hrir_coeff_tar(d, 1, coeff_idx, right0);
@@ -947,11 +446,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         break;
     }
     case NV1BA0_PIO_SET_HRIR_X: {
-        if (fe_hrtf_entry_oob(method, d->vp.hrtf.current_entry)) {
-            break;
-        }
-        int8_t left30 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
-        int8_t right30 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
+        assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
+        uint8_t left30 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
+        uint8_t right30 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
         int16_t itd = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
         set_hrir_coeff_tar(d, 0, 30, left30);
         set_hrir_coeff_tar(d, 1, 30, right30);
@@ -966,10 +463,10 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         // FIXME: NV_PAPU_VPSGEADDR is probably bad, as outbuf SGE use the same
         // handle range (or that is also wrong)
         hwaddr sge_address =
-            qatomic_read(&d->regs[NV_PAPU_VPSGEADDR]) + d->vp.inbuf_sge_handle * 8;
-        ram_stl(d, sge_address,
-                argument &
-                    NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET_PARAMETER);
+            d->regs[NV_PAPU_VPSGEADDR] + d->vp.inbuf_sge_handle * 8;
+        stl_le_phys(&address_space_memory, sge_address,
+                    argument &
+                        NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET_PARAMETER);
         DPRINTF("Wrote inbuf SGE[0x%X] = 0x%08X\n", d->vp.inbuf_sge_handle,
                 argument & NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET_PARAMETER);
         break;
@@ -1002,28 +499,18 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         // NV_PAPU_GPFADDR   GP outbufs
         // But how does it know which outbuf is being written?!
         hwaddr sge_address =
-            qatomic_read(&d->regs[NV_PAPU_VPSGEADDR]) + d->vp.outbuf_sge_handle * 8;
-        ram_stl(d, sge_address,
-                argument &
-                    NV1BA0_PIO_SET_CURRENT_OUTBUF_SGE_OFFSET_PARAMETER);
+            d->regs[NV_PAPU_VPSGEADDR] + d->vp.outbuf_sge_handle * 8;
+        stl_le_phys(&address_space_memory, sge_address,
+                    argument &
+                        NV1BA0_PIO_SET_CURRENT_OUTBUF_SGE_OFFSET_PARAMETER);
         DPRINTF("Wrote outbuf SGE[0x%X] = 0x%08X\n", d->vp.outbuf_sge_handle,
                 argument & NV1BA0_PIO_SET_CURRENT_OUTBUF_SGE_OFFSET_PARAMETER);
         break;
     }
     case NV1BA0_PIO_SET_VOICE_SSL_A: {
         int ssl = 0;
-        /*
-         * Same as the HRTF case: FECV is a raw guest value, so keep it
-         * unsigned and bounds-check it instead of asserting. The
-         * assert this replaces read FECV into a signed int, so it
-         * passed for any value >= 0x80000000 and ssl[] was then
-         * written at a negative index.
-         */
-        uint32_t current_voice = qatomic_read(&d->regs[NV_PAPU_FECV]);
-        if (current_voice >= MCPX_HW_MAX_VOICES) {
-            DPRINTF("SSL for out-of-range voice %u ignored\n", current_voice);
-            break;
-        }
+        int current_voice = d->regs[NV_PAPU_FECV];
+        assert(current_voice < MCPX_HW_MAX_VOICES);
         d->vp.ssl[current_voice].base[ssl] =
             GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
         d->vp.ssl[current_voice].count[ssl] =
@@ -1037,18 +524,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     // FIXME: Refactor into above
     case NV1BA0_PIO_SET_VOICE_SSL_B: {
         int ssl = 1;
-        /*
-         * Same as the HRTF case: FECV is a raw guest value, so keep it
-         * unsigned and bounds-check it instead of asserting. The
-         * assert this replaces read FECV into a signed int, so it
-         * passed for any value >= 0x80000000 and ssl[] was then
-         * written at a negative index.
-         */
-        uint32_t current_voice = qatomic_read(&d->regs[NV_PAPU_FECV]);
-        if (current_voice >= MCPX_HW_MAX_VOICES) {
-            DPRINTF("SSL for out-of-range voice %u ignored\n", current_voice);
-            break;
-        }
+        int current_voice = d->regs[NV_PAPU_FECV];
+        assert(current_voice < MCPX_HW_MAX_VOICES);
         d->vp.ssl[current_voice].base[ssl] =
             GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
         d->vp.ssl[current_voice].count[ssl] =
@@ -1060,13 +537,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         break;
     }
     case NV1BA0_PIO_SET_CURRENT_SSL: {
-        static bool warned;
-        if ((argument & 0x3f) ||
-            argument >= MCPX_HW_MAX_SSL_PRDS * NV_PSGE_SIZE) {
-            /* ssl_base_page keeps its last good value */
-            fe_dropped(&warned, method, "SSL base", argument);
-            break;
-        }
+        assert((argument & 0x3f) == 0);
+        assert(argument < (MCPX_HW_MAX_SSL_PRDS*NV_PSGE_SIZE));
         d->vp.ssl_base_page = argument;
         break;
     }
@@ -1075,13 +547,11 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         // 64 offset/base pairs relative to segment base
         // FIXME: Entries are 64b, assuming they are stored
         // like this <[offset,length],...>
-        if (fe_misaligned(method)) {
-            break;
-        }
-        hwaddr addr = qatomic_read(&d->regs[NV_PAPU_VPSSLADDR])
+        assert((method & 0x3) == 0);
+        hwaddr addr = d->regs[NV_PAPU_VPSSLADDR]
                       + (d->vp.ssl_base_page * 8)
                       + (method - NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET);
-        ram_stl(d, addr, argument);
+        stl_le_phys(&address_space_memory, addr, argument);
         DPRINTF("  ssl_segment[%x + %x].%s = %x\n",
             d->vp.ssl_base_page,
             (method - NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET)/8,
@@ -1100,41 +570,21 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         break;
     case NV1BA0_PIO_SET_SUBMIX_HEADROOM ...
          NV1BA0_PIO_SET_SUBMIX_HEADROOM+4*(NUM_MIXBINS-1):
-        if (fe_misaligned(method)) {
-            break;
-        }
+        assert((method & 3) == 0);
         slot = (method-NV1BA0_PIO_SET_SUBMIX_HEADROOM)/4;
         d->vp.submix_headroom[slot] =
             argument & NV1BA0_PIO_SET_SUBMIX_HEADROOM_AMOUNT;
         break;
     case SE2FE_IDLE_VOICE:
-        if (qatomic_read(&d->regs[NV_PAPU_FETFORCE1]) &
-            NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE) {
-            /*
-             * Collapse the FEMETHMODE + FETRAPREASON masks+sets into a
-             * single atomic store. We hold d->lock so no other writer
-             * contends; a plain read-modify-write under lock would be
-             * correct but the lock-free MMIO reader would still see
-             * four intermediate states across 4 separate atomic ops.
-             * One qatomic_set makes the field transition atomic from
-             * the reader's point of view as well.
-             */
-            uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
-            fectl &= ~(NV_PAPU_FECTL_FEMETHMODE |
-                       NV_PAPU_FECTL_FETRAPREASON);
-            fectl |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED |
-                     NV_PAPU_FECTL_FETRAPREASON_REQUESTED;
-            qatomic_set(&d->regs[NV_PAPU_FECTL], fectl);
+        if (d->regs[NV_PAPU_FETFORCE1] & NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE) {
+            d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+            d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+            d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FETRAPREASON;
+            d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FETRAPREASON_REQUESTED;
             DPRINTF("idle voice %d\n", argument);
             d->set_irq = true;
         } else {
-            /* No idle-voice trap requested: leave the voice in its list. */
-            static bool warned;
-            if (!qatomic_xchg(&warned, true)) {
-                fprintf(stderr, "mcpx apu: idle voice %u in a voice list "
-                        "with NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE clear; not "
-                        "trapped (reported once per run)\n", argument);
-            }
+            assert(!"SE2FE_IDLE_VOICE called but NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE not enabled");
         }
         break;
     default:
@@ -1213,21 +663,16 @@ static void vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     case NV1BA0_PIO_SET_HRTF_HEADROOM:
     case NV1BA0_PIO_SET_SUBMIX_HEADROOM ...
          NV1BA0_PIO_SET_SUBMIX_HEADROOM+4*(NUM_MIXBINS-1):
-        qemu_mutex_lock(&d->lock);
+        /* TODO: these should instead be queueing up fe commands */
         fe_method(d, addr, val);
-        qemu_mutex_unlock(&d->lock);
         break;
 
     case NV1BA0_PIO_GET_VOICE_POSITION:
     case NV1BA0_PIO_SET_CONTEXT_DMA_NOTIFY:
-    case NV1BA0_PIO_SET_CURRENT_SSL_CONTEXT_DMA: {
-        static bool warned;
-        if (!qatomic_xchg(&warned, true)) {
-            fprintf(stderr, "mcpx apu: unimplemented VP method 0x%x ignored "
-                    "(reported once per run)\n", (unsigned)addr);
-        }
-        break;
-    }
+    case NV1BA0_PIO_SET_CURRENT_SSL_CONTEXT_DMA:
+        DPRINTF("unhandled method: %" HWADDR_PRIx " = %" HWADDR_PRIx "\n", addr,
+                val);
+        assert(0);
     default:
         break;
     }
@@ -1238,13 +683,19 @@ const MemoryRegionOps vp_ops = {
     .write = vp_write,
 };
 
-static hwaddr get_data_ptr(MCPXAPUState *d, hwaddr sge_base,
-                           unsigned int max_sge, uint32_t addr)
+static hwaddr get_data_ptr(hwaddr sge_base, unsigned int max_sge, uint32_t addr,
+                           MCPXAPUSGETranslationCache *cache)
 {
     unsigned int entry = addr / TARGET_PAGE_SIZE;
-    assert(entry <= max_sge);
-    uint32_t prd_address = ram_ldl(d, sge_base + entry * 4 * 2);
-    return prd_address + addr % TARGET_PAGE_SIZE;
+    if (entry > max_sge) {
+        DPRINTF("get_data_ptr: entry %u > max_sge %u (addr 0x%08X)\n",
+                entry, max_sge, addr);
+        return 0;
+    }
+    uint32_t prd_address = mcpx_apu_sge_read_descriptor(
+        cache, sge_base + entry * 4 * 2);
+    DPRINTF("Addr: 0x%08X, control: 0x%08X\n", prd_address, prd_control);
+    return prd_address + (addr & (TARGET_PAGE_SIZE - 1));
 }
 
 static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
@@ -1338,15 +789,10 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
         if (decay_rate == 0) {
             value = 0.0f;
         } else {
-            /*
-             * Original: expf(((decay_rate*16 - count) * 4096 / decay_rate) *
-             *                g_decay_base_log)
-             * Equivalent to g_env_decay_lut keyed on s = count/(decay_rate*16)
-             * since (decay_rate*16 - count) * 4096 / decay_rate ==
-             * 65536 * (1 - count/(decay_rate*16)) for decay_rate > 0.
-             */
-            float s = (float)count / (float)(decay_rate * 16);
-            value = 255.0f * env_lut_lookup(g_env_decay_lut, s);
+            // FIXME: This formula and threshold is not accurate, but I can't
+            // get it any better for now
+            value = 255.0f * powf(0.99988799f, (decay_rate * 16 - count) *
+                                                   4096 / decay_rate);
         }
         if (value <= (sustain_level + 0.2f) || (value > 255.0f)) {
             // FIXME: Should we still update lvl?
@@ -1391,8 +837,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
             // each round.
             float pos = clampf(1 - count / (release_rate * 16.0), 0, 1);
             uint8_t lvl = voice_get_mask(d, v, lvl_reg, lvl_mask);
-            /* Original: expf(-6.91f * pos) * lvl. */
-            value = env_lut_lookup(g_env_release_lut, pos) * lvl;
+            value = powf(M_E, -6.91*pos)*lvl;
             count--; // FIXME: Should release count ascend or descend?
             voice_set_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
         }
@@ -1401,49 +846,13 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
     }
     case NV_PAVS_VOICE_PAR_STATE_EFCUR_FORCE_RELEASE:
         if (count_mask == NV_PAVS_VOICE_CUR_ECNT_EACOUNT) {
-            voice_off(d, v, XEMU_VOICE_WHY_ENV);
+            voice_off(d, v);
         }
         return 0.0f;
-    default: {
-        /* EACUR/EFCUR 8..15 (VOICE_ON's bits, or guest RAM): no such state */
-        static bool warned;
-        if (!qatomic_xchg(&warned, true)) {
-            fprintf(stderr, "mcpx apu: voice %u in unknown envelope state "
-                    "0x%x; silent (reported once per run)\n", v, cur);
-        }
+    default:
+        fprintf(stderr, "Unknown envelope state 0x%x\n", cur);
+        assert(!"Unknown envelope state");
         return 0.0f;
-    }
-    }
-}
-
-/*
- * Decode an ADPCM block the voice just read into filter->adpcm.pcm, unless
- * that already holds the decode of these bytes.
- */
-static void voice_adpcm_decode(MCPXAPUVoiceFilter *filter,
-                               const uint32_t *block, size_t size,
-                               unsigned int channels)
-{
-    if (filter->adpcm.size == size && filter->adpcm.channels == channels &&
-        !memcmp(filter->adpcm.raw, block, size)) {
-        return;
-    }
-    memcpy(filter->adpcm.raw, block, size);
-    filter->adpcm.size = size;
-    filter->adpcm.channels = channels;
-    if (unlikely(adpcm_decode_block(filter->adpcm.pcm, (const uint8_t *)block,
-                                    size, channels) <
-                 ADPCM_SAMPLES_PER_BLOCK)) {
-        /*
-         * A malformed or short block leaves samples unwritten, which the
-         * old per-call stack buffer read as zeros (-ftrivial-auto-var-init
-         * =zero). Decode it over zeros, so that pcm stays a function of
-         * the bytes and such a block plays silence, not the tail of this
-         * voice's previous block.
-         */
-        memset(filter->adpcm.pcm, 0, sizeof(filter->adpcm.pcm));
-        adpcm_decode_block(filter->adpcm.pcm, (const uint8_t *)block, size,
-                           channels);
     }
 }
 
@@ -1451,32 +860,21 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                        int num_samples_requested)
 {
     assert(v < MCPX_HW_MAX_VOICES);
-    /*
-     * This runs inside the resampler callback for every active voice,
-     * potentially several times per frame. Nine of the fields live in
-     * the single CFG_FMT word — load it once and bit-extract locally
-     * instead of paying the voice_get_mask fanout per field (same
-     * pattern as the batched reads in voice_process).
-     */
-    uint32_t cfg_fmt = voice_get_word(d, v, NV_PAVS_VOICE_CFG_FMT);
-    bool stereo = extract_field(cfg_fmt, NV_PAVS_VOICE_CFG_FMT_STEREO);
+    bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                 NV_PAVS_VOICE_CFG_FMT_STEREO);
     unsigned int channels = stereo ? 2 : 1;
-    unsigned int sample_size =
-        extract_field(cfg_fmt, NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE);
+    unsigned int sample_size = voice_get_mask(
+        d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE);
     unsigned int container_sizes[4] = { 1, 2, 0, 4 }; /* B8, B16, ADPCM, B32 */
-    unsigned int container_size_index =
-        extract_field(cfg_fmt, NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE);
+    unsigned int container_size_index = voice_get_mask(
+        d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE);
     unsigned int container_size = container_sizes[container_size_index];
-    bool stream = extract_field(cfg_fmt, NV_PAVS_VOICE_CFG_FMT_DATA_TYPE);
-    bool loop = extract_field(cfg_fmt, NV_PAVS_VOICE_CFG_FMT_LOOP);
-    unsigned int samples_per_block =
-        1 + extract_field(cfg_fmt, NV_PAVS_VOICE_CFG_FMT_SAMPLES_PER_BLOCK);
-    bool persist = extract_field(cfg_fmt, NV_PAVS_VOICE_CFG_FMT_PERSIST);
-    bool multipass = extract_field(cfg_fmt, NV_PAVS_VOICE_CFG_FMT_MULTIPASS);
-    bool linked =
-        extract_field(cfg_fmt, NV_PAVS_VOICE_CFG_FMT_LINKED); /* FIXME? */
+    bool stream = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                 NV_PAVS_VOICE_CFG_FMT_DATA_TYPE);
     bool paused = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                  NV_PAVS_VOICE_PAR_STATE_PAUSED);
+    bool loop =
+        voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_LOOP);
     uint32_t ebo = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT,
                                   NV_PAVS_VOICE_PAR_NEXT_EBO);
     uint32_t cbo = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET,
@@ -1485,6 +883,15 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                                   NV_PAVS_VOICE_CUR_PSH_SAMPLE_LBO);
     uint32_t ba = voice_get_mask(d, v, NV_PAVS_VOICE_CUR_PSL_START,
                                  NV_PAVS_VOICE_CUR_PSL_START_BA);
+    unsigned int samples_per_block =
+        1 + voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                           NV_PAVS_VOICE_CFG_FMT_SAMPLES_PER_BLOCK);
+    bool persist = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                  NV_PAVS_VOICE_CFG_FMT_PERSIST);
+    bool multipass = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                    NV_PAVS_VOICE_CFG_FMT_MULTIPASS);
+    bool linked = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                 NV_PAVS_VOICE_CFG_FMT_LINKED); /* FIXME? */
 
     assert(!multipass); // Multipass is handled before this
 
@@ -1501,9 +908,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
     size_t block_size;
 
     int adpcm_block_index = -1;
-    uint32_t adpcm_block[ADPCM_MAX_BLOCK_BYTES / 4];
-    MCPXAPUVoiceFilter *filter = &d->vp.filters[v];
-    const int16_t *adpcm_decoded = filter->adpcm.pcm;
+    uint32_t adpcm_block[MCPX_ADPCM_MAX_BLOCK_BYTES / sizeof(uint32_t)];
+    const int16_t *adpcm_decoded = NULL;
+    int adpcm_decoded_samples = 0;
+    g_auto(MCPXAPUSGETranslationCache) sge_cache = { 0 };
 
     // FIXME: Only update if necessary
     struct McpxApuDebugVoice *dbg = &g_dbg.vp.v[v];
@@ -1540,13 +948,12 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 DPRINTF("Voice %d envelope not in release state (%d) and "
                         "persist is not set. Ending stream now!\n",
                         v, eacur);
-                voice_off(d, v, XEMU_VOICE_WHY_STREAM);
+                voice_off(d, v);
                 return -1;
             }
         }
 
         DPRINTF("**** STREAMING (%d) ****\n", v);
-        /* A stream ignores LOOP (it only reaches the debug view) */
 
         ssl_index = d->vp.ssl[v].ssl_index;
         ssl_seg = d->vp.ssl[v].ssl_seg;
@@ -1561,7 +968,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
             d->vp.ssl[v].ssl_seg = 0;
             if (!persist) {
                 d->vp.ssl[v].ssl_index = 0;
-                voice_off(d, v, XEMU_VOICE_WHY_END);
+                voice_off(d, v);
             } else {
                 set_notify_status(
                     d, v, MCPX_HW_NOTIFIER_SSLA_DONE + d->vp.ssl[v].ssl_index,
@@ -1570,49 +977,26 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
             return -1;
         }
 
-        hwaddr addr = qatomic_read(&d->regs[NV_PAPU_VPSSLADDR]) + page * 8;
-        segment_offset = ram_ldl(d, addr);
-        segment_length = ram_ldl(d, addr + 4);
-        if (segment_offset == 0) {
-            /*
-             * An SSL entry the guest hasn't written yet (Top Spin, Advent
-             * Rising, upstream #380 and PR #3072): play silence this frame
-             * and read it again next frame, instead of aborting.
-             */
-            static bool warned;
-            if (!qatomic_xchg(&warned, true)) {
-                fprintf(stderr,
-                        "mcpx apu: voice %u SSL page %d not populated "
-                        "(offset 0, length 0x%x); voice silent until "
-                        "written (reported once per run)\n",
-                        v, page, segment_length);
-            }
+        hwaddr addr = d->regs[NV_PAPU_VPSSLADDR] + page * 8;
+        segment_offset = ldl_le_phys(&address_space_memory, addr);
+        segment_length = ldl_le_phys(&address_space_memory, addr + 4);
+
+        if (segment_offset == 0 || segment_length == 0) {
+            DPRINTF("VP: Null or uninitialized descriptor encountered for voice\n");
+            memset(samples, 0, num_samples_requested * sizeof(float) * 2);
             return -1;
         }
+
         seg_len = (segment_length >> 0) & 0xffff;
         seg_cs = (segment_length >> 16) & 3;
         seg_spb = (segment_length >> 18) & 0x1f;
         seg_s = (segment_length >> 23) & 1;
-        if (segment_length == 0 || seg_len == 0 ||
-            seg_cs != container_size_index ||
-            (seg_spb + 1) != samples_per_block || seg_s != stereo) {
-            /* An SSL entry that disagrees with the voice's format: silence */
-            static bool warned_fmt;
-            if (!qatomic_xchg(&warned_fmt, true)) {
-                fprintf(stderr,
-                        "mcpx apu: voice %u SSL page %d (length 0x%x) "
-                        "disagrees with the voice format; silent until "
-                        "rewritten (reported once per run)\n",
-                        v, page, segment_length);
-            }
-            return -1;
-        }
         container_size_index = seg_cs;
         if (seg_cs == NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_ADPCM) {
             sample_size = NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24;
         }
 
-        ebo = seg_len - 1; // FIXME: Confirm seg_len-1 is last valid sample index
+        ebo = (seg_len > 0) ? (seg_len - 1) : 0; // FIXME: Confirm seg_len-1 is last valid sample index
 
         DPRINTF("Segment: SSL%c[%d]\n", 'A' + ssl_index, ssl_seg);
         DPRINTF("Page: %x\n", page);
@@ -1646,8 +1030,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
     DPRINTF("CBO=%d EBO=%d\n", cbo, ebo);
 
     block_size *= samples_per_block;
-
-    if (adpcm && block_size > sizeof(adpcm_block)) {
+    if (adpcm &&
+        (block_size > sizeof(adpcm_block) ||
+         !mcpx_apu_adpcm_fits_cache(block_size, channels))) {
+        mcpx_apu_adpcm_cache_reset(&d->vp.filters[v].adpcm_cache);
         return -1;
     }
 
@@ -1661,11 +1047,14 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
             if (adpcm_block_index != block_index) {
                 uint32_t linear_addr = block_index * block_size;
                 if (stream) {
-                    /* A partial last block (seg_len not a multiple of 64)
-                     * reads whole, bounded by RAM below */
                     hwaddr addr = segment_offset + linear_addr;
-                    if (__builtin_expect(addr + block_size <= d->ram_size, 1)) {
-                        memcpy(adpcm_block, &d->ram_ptr[addr], block_size);
+                    int max_seg_byte = (seg_len >> 6) * block_size;
+                    uint64_t ram_size = memory_region_size(d->ram);
+                    if (segment_offset != 0 &&
+                        (linear_addr + block_size) <= (uint32_t)max_seg_byte &&
+                        (addr + block_size) <= ram_size) {
+                        memcpy(adpcm_block, &d->ram_ptr[addr],
+                               block_size); // FIXME: Use idiomatic DMA function
                     } else {
                         memset(adpcm_block, 0, block_size);
                     }
@@ -1673,14 +1062,23 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                     linear_addr += ba;
                     for (unsigned int word_index = 0;
                          word_index < (9 * samples_per_block); word_index++) {
-                        hwaddr addr = get_data_ptr(d, qatomic_read(&d->regs[NV_PAPU_VPSGEADDR]),
-                                                   0xFFFFFFFF, linear_addr);
-                        adpcm_block[word_index] = ram_ldl(d, addr);
+                        hwaddr addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR],
+                                                   0xFFFFFFFF, linear_addr,
+                                                   &sge_cache);
+                        adpcm_block[word_index] =
+                            ldl_le_phys(&address_space_memory, addr);
                         linear_addr += 4;
                     }
                 }
-                voice_adpcm_decode(filter, adpcm_block, block_size, channels);
+                adpcm_decoded = mcpx_apu_adpcm_decode_cached(
+                    &d->vp.filters[v].adpcm_cache, (uint8_t *)adpcm_block,
+                    block_size, channels, &adpcm_decoded_samples, NULL);
                 adpcm_block_index = block_index;
+            }
+
+            if (adpcm_decoded == NULL || adpcm_decoded_samples <= 0 ||
+                block_position >= (unsigned int)adpcm_decoded_samples) {
+                goto adpcm_invalid;
             }
 
             samples[sample_count][0] =
@@ -1697,44 +1095,42 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 addr = segment_offset + cbo * block_size;
             } else {
                 uint32_t linear_addr = ba + cbo * block_size;
-                addr = get_data_ptr(d, qatomic_read(&d->regs[NV_PAPU_VPSGEADDR]),
-                                    0xFFFFFFFF, linear_addr);
+                addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF,
+                                    linear_addr, &sge_cache);
             }
 
-            if (sample_size == NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16 &&
-                stereo) {
-                uint32_t pair = ram_ldl(d, addr);
-                samples[sample_count][0] = int16_to_float(pair & 0xffff);
-                samples[sample_count][1] = int16_to_float((pair >> 16) & 0xffff);
-                addr += 4;
-            } else {
-                for (unsigned int channel = 0; channel < channels; channel++) {
-                    uint32_t ival;
-                    float fval;
+            uint64_t ram_size = memory_region_size(d->ram);
+            bool valid_stream_addr = (!stream ||
+                (segment_offset != 0 && (addr + (hwaddr)container_size * channels) <= ram_size));
+
+            for (unsigned int channel = 0; channel < channels; channel++) {
+                uint32_t ival;
+                float fval = 0.0f;
+                if (valid_stream_addr) {
                     switch (sample_size) {
                     case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_U8:
-                        ival = ram_ldb(d, addr);
+                        ival = ldub_phys(&address_space_memory, addr);
                         fval = uint8_to_float(ival & 0xff);
                         break;
                     case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16:
-                        ival = ram_ldw(d, addr);
+                        ival = lduw_le_phys(&address_space_memory, addr);
                         fval = int16_to_float(ival & 0xffff);
                         break;
                     case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24:
-                        ival = ram_ldl(d, addr);
+                        ival = ldl_le_phys(&address_space_memory, addr);
                         fval = int24_to_float(ival);
                         break;
                     case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S32:
-                        ival = ram_ldl(d, addr);
+                        ival = ldl_le_phys(&address_space_memory, addr);
                         fval = int32_to_float(ival);
                         break;
                     default:
                         assert(!"Invalid sample size for NV_PAYS_VOICE_CFG_FMT");
                         break;
                     }
-                    samples[sample_count][channel] = fval;
-                    addr += container_size;
                 }
+                samples[sample_count][channel] = fval;
+                addr += container_size;
             }
         }
 
@@ -1762,7 +1158,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 cbo = lbo;
             } else {
                 cbo = ebo;
-                voice_off(d, v, XEMU_VOICE_WHY_END);
+                voice_off(d, v);
                 DPRINTF("end of buffer!\n");
             }
         }
@@ -1771,6 +1167,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
     voice_set_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET,
                    NV_PAVS_VOICE_PAR_OFFSET_CBO, cbo);
     return sample_count;
+
+adpcm_invalid:
+    mcpx_apu_adpcm_cache_reset(&d->vp.filters[v].adpcm_cache);
+    return -1;
 }
 
 static long voice_resample_callback(void *cb_data, float **data)
@@ -1796,114 +1196,50 @@ static long voice_resample_callback(void *cb_data, float **data)
         sample_count += count;
     }
 
-    if (sample_count < NUM_SAMPLES_PER_FRAME) {
-        /* Starvation causes SRC hang on repeated calls. Provide silence. */
-        memset(&filter->resample_buf[2*sample_count], 0,
-            2*(NUM_SAMPLES_PER_FRAME-sample_count)*sizeof(float));
-        sample_count = NUM_SAMPLES_PER_FRAME;
+    if (sample_count == 0) {
+        *data = NULL;
+        return 0;
     }
 
-    if (filter->src.channels == 1) {
-        /*
-         * voice_get_samples writes 2-channel interleaved even for
-         * mono voices (stereo bit off → the inner loop writes [0],
-         * then the end-of-iteration duplicates [0] into [1]).
-         * Compact in place so the resampler operates on 1-channel
-         * frames and skips half the linear-interp arithmetic.
-         * Starting at i == 1 avoids the self-assign for index 0.
-         */
-        for (int i = 1; i < sample_count; i++) {
-            filter->resample_buf[i] = filter->resample_buf[2 * i];
-        }
+    if (filter->resampler.channels == 1) {
+        mcpx_apu_pack_mono_samples((const float (*)[2])filter->resample_buf,
+                                   filter->mono_resample_buf,
+                                   sample_count);
+        *data = filter->mono_resample_buf;
+    } else {
+        *data = filter->resample_buf;
     }
-
-    *data = filter->resample_buf;
     return sample_count;
 }
 
-/* The resampler, compiled for each channel count. */
-static __attribute__((noinline)) long
-voice_src_read(MCPXAPUVoiceFilter *filter, double ratio, long frames,
-               float *out)
-{
-    if (filter->src.channels == 2) {
-        return linear_src_callback_read(&filter->src, voice_resample_callback,
-                                        filter, ratio, frames, out, 2);
-    }
-    return linear_src_callback_read(&filter->src, voice_resample_callback,
-                                    filter, ratio, frames, out, 1);
-}
-
 static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
-                          int requested_num, float rate)
+                          int requested_num, float rate, bool stereo)
 {
     assert(v < MCPX_HW_MAX_VOICES);
     MCPXAPUVoiceFilter *filter = &d->vp.filters[v];
+    int channels = stereo ? 2 : 1;
 
-    /*
-     * NOTE: An earlier "rate == 1.0 fast path" that skipped the resampler
-     * entirely was reverted. It produced audible artifacts / hangs on
-     * voice drain (voice_resample_callback pads with silence on
-     * starvation so the resampler always returns NUM_SAMPLES_PER_FRAME;
-     * the fast path returned early instead, and voice_process's outer
-     * loop can deadlock retrying on a voice that's draining to completion
-     * during scene transitions). Keep the full resampler path even
-     * for rate ≈ 1.0; linear mode passes through unchanged samples
-     * cheaply, and the callback overhead is negligible at 48 kHz.
-     */
+    if (filter->resampler.cb != NULL &&
+        filter->resampler.channels != channels) {
+        voice_resample_reset(filter);
+    }
 
-    bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
-                                 NV_PAVS_VOICE_CFG_FMT_STEREO);
-
-    /*
-     * The channel count is fixed while a voice plays; a voice-slot format
-     * change (e.g. guest reconfigures a previously-stereo slot as mono)
-     * restarts the resampler, as a new libsamplerate state used to.
-     */
-    if (filter->src.channels != (stereo ? 2 : 1)) {
+    if (filter->resampler.cb == NULL) {
         filter->voice = v;
-        linear_src_reset(&filter->src, stereo ? 2 : 1);
+        mcpx_voice_resampler_init(&filter->resampler, &voice_resample_callback,
+                                  filter, channels);
     }
 
-    if (stereo) {
-        int count = voice_src_read(filter, rate, requested_num,
-                                   (float *)samples);
-        if (count == -1) {
-            DPRINTF("resample error\n");
-        }
-        if (count != requested_num) {
-            DPRINTF("resample returned fewer than expected: %d\n", count);
-            if (count == 0) {
-                return -1;
-            }
-        }
-        return count;
-    }
-
-    /*
-     * Mono path: the resampler writes 1 float per frame into mono_out.
-     * Broadcast each sample into both columns of samples[][2] so all
-     * downstream stereo-in-2-channel consumers (SVF, HRTF, mixbin
-     * accumulation) see the same interleaved layout as before.
-     * mono_out is sized NUM_SAMPLES_PER_FRAME — the outer
-     * voice_process loop never asks for more per call.
-     */
-    assert(requested_num <= NUM_SAMPLES_PER_FRAME);
-    float mono_out[NUM_SAMPLES_PER_FRAME];
-    int count = voice_src_read(filter, rate, requested_num, mono_out);
-    if (count == -1) {
-        DPRINTF("resample error\n");
-    }
+    int count = mcpx_voice_resampler_process(&filter->resampler, (double)rate,
+                                             requested_num, samples);
     if (count != requested_num) {
         DPRINTF("resample returned fewer than expected: %d\n", count);
+
         if (count == 0) {
             return -1;
         }
     }
-    for (int i = 0; i < count; i++) {
-        samples[i][0] = mono_out[i];
-        samples[i][1] = mono_out[i];
-    }
+
     return count;
 }
 
@@ -1911,9 +1247,8 @@ static int peek_ahead_multipass_bin(MCPXAPUState *d, uint16_t v,
                                     uint16_t *dst_voice)
 {
     bool first = true;
-    int max_iter = MCPX_HW_MAX_VOICES;
 
-    while (v != 0xFFFF && max_iter-- > 0) {
+    while (v != 0xFFFF) {
         bool multipass = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                         NV_PAVS_VOICE_CFG_FMT_MULTIPASS);
         if (multipass) {
@@ -1984,9 +1319,20 @@ static void get_multipass_samples(MCPXAPUState *d,
                                 NV_PAVS_VOICE_CFG_FMT_MULTIPASS_BIN);
     dbg->multipass_bin = mp_bin;
 
+    uint32_t fmt_headroom = 0;
+#ifdef NV_PAVS_VOICE_CFG_FMT_HEADROOM
+    fmt_headroom = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                  NV_PAVS_VOICE_CFG_FMT_HEADROOM);
+#elif defined(NV_PAVS_VOICE_CFG_FMT_GAIN)
+    fmt_headroom = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                  NV_PAVS_VOICE_CFG_FMT_GAIN);
+#endif
+    float mp_scale = (float)(1u << (fmt_headroom & 7u));
+
     for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-        samples[i][0] = mixbins[mp_bin][i];
-        samples[i][1] = mixbins[mp_bin][i];
+        float s = mixbins[mp_bin][i] * mp_scale;
+        samples[i][0] = s;
+        samples[i][1] = s;
     }
 
     // DirectSound sets clear mix to true
@@ -2002,44 +1348,15 @@ static void get_multipass_samples(MCPXAPUState *d,
 
 static void voice_process(MCPXAPUState *d,
                           float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
-                          uint32_t *bins_written,
                           float sample_buf[NUM_SAMPLES_PER_FRAME][2],
-                          uint16_t v, int voice_list)
+                          uint16_t v, int voice_list, bool allow_3d)
 {
     assert(v < MCPX_HW_MAX_VOICES);
-
-    hwaddr voice_addr = qatomic_read(&d->regs[NV_PAPU_VPVADDR]) +
-                        v * NV_PAVS_SIZE;
-    uint32_t voice_buf[NV_PAVS_SIZE / 4];
-    bool in_ram = __builtin_expect(voice_addr + NV_PAVS_SIZE <= d->ram_size,
-                                   1);
-
-    /*
-     * Peek PAUSED and STEREO from guest RAM before the 128-byte
-     * memcpy. When the voice is paused, the rest of voice_process
-     * short-circuits to cleanup without ever consuming voice_buf —
-     * the memcpy + filters[v].voice_buf assignment are pure waste.
-     * In the common in-RAM case load the two words directly off the
-     * already-computed voice_addr instead of paying voice_get_mask's
-     * VPVADDR reload + address recompute twice. The fallback keeps
-     * voice_get_mask semantics (filters[v].voice_buf is guaranteed
-     * NULL on entry because the cleanup label reset it last call).
-     */
-    bool stereo, paused;
-    if (in_ram) {
-        uint32_t fmt = ldl_le_p(&d->ram_ptr[voice_addr +
-                                            NV_PAVS_VOICE_CFG_FMT]);
-        uint32_t state = ldl_le_p(&d->ram_ptr[voice_addr +
-                                              NV_PAVS_VOICE_PAR_STATE]);
-        stereo = extract_field(fmt, NV_PAVS_VOICE_CFG_FMT_STEREO);
-        paused = extract_field(state, NV_PAVS_VOICE_PAR_STATE_PAUSED);
-    } else {
-        stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
-                                NV_PAVS_VOICE_CFG_FMT_STEREO);
-        paused = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                NV_PAVS_VOICE_PAR_STATE_PAUSED);
-    }
+    bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                 NV_PAVS_VOICE_CFG_FMT_STEREO);
     unsigned int channels = stereo ? 2 : 1;
+    bool paused = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                 NV_PAVS_VOICE_PAR_STATE_PAUSED);
 
     struct McpxApuDebugVoice *dbg = &g_dbg.vp.v[v];
     dbg->active = true;
@@ -2047,19 +1364,7 @@ static void voice_process(MCPXAPUState *d,
     dbg->paused = paused;
 
     if (paused) {
-        /*
-         * filters[v].voice_buf was never set, so no cleanup needed.
-         * Mirror what the cleanup label would do out of paranoia — it
-         * is already NULL on entry but re-asserting keeps the
-         * invariant obvious to any future reader.
-         */
-        d->vp.filters[v].voice_buf = NULL;
         return;
-    }
-
-    if (in_ram) {
-        memcpy(voice_buf, &d->ram_ptr[voice_addr], NV_PAVS_SIZE);
-        d->vp.filters[v].voice_buf = voice_buf;
     }
 
     float ef_value = voice_step_envelope(
@@ -2073,8 +1378,7 @@ static void voice_process(MCPXAPUState *d,
                                NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH);
     int8_t ps = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_ENV0,
                                NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE);
-    int pitch_idx = (int)(p + ps * 32 * ef_value);
-    float rate = g_pitch_lut[(uint16_t)pitch_idx];
+    float rate = 1.0 / powf(2.0f, (p + ps * 32 * ef_value) / 4096.0f);
     dbg->rate = rate;
 
     float ea_value = voice_step_envelope(
@@ -2098,13 +1402,14 @@ static void voice_process(MCPXAPUState *d,
             int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                         NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
             if (!active) {
-                goto cleanup;
+                return;
             }
             int count =
                 voice_resample(d, v, &samples[sample_count],
-                               NUM_SAMPLES_PER_FRAME - sample_count, rate);
+                               NUM_SAMPLES_PER_FRAME - sample_count, rate,
+                               stereo);
             if (count < 0) {
-                goto cleanup;
+                break;
             }
             sample_count += count;
         }
@@ -2113,71 +1418,68 @@ static void voice_process(MCPXAPUState *d,
     int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
     if (!active) {
-        goto cleanup;
+        return;
     }
 
-    /*
-     * Fold 14 voice_get_mask calls (4 VBIN + 2 VBIN + 2 FMT + 6 VOL +
-     * 6 fragment reads) into 4 full-word reads (VBIN, FMT, VOLA,
-     * VOLB, VOLC) plus bit extracts. Each extract_field call is
-     * constant-mask so ctz32 folds at compile time; the remaining
-     * runtime cost is a single `and+lsr` per field. The three VOL
-     * words would otherwise be touched 10× between them through
-     * voice_get_mask's voice_buf / ram_ldl fallback chain.
-     *
-     * 3D voices (v < MCPX_HW_MAX_3D_VOICES) still overwrite bin[0..3]
-     * from hrtf_submix; we skip the VBIN read entirely on that path
-     * since V0BIN..V5BIN go unused (V4BIN/V5BIN too — the HRTF
-     * submix defines all 4 bins for that voice class per the
-     * existing comment that motivated the original split).
-     */
-    uint32_t fmt_word = voice_get_word(d, v, NV_PAVS_VOICE_CFG_FMT);
-
     int bin[8];
-    if (v < MCPX_HW_MAX_3D_VOICES) {
+    bin[0] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN,
+                            NV_PAVS_VOICE_CFG_VBIN_V0BIN);
+    bin[1] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN,
+                            NV_PAVS_VOICE_CFG_VBIN_V1BIN);
+    bin[2] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN,
+                            NV_PAVS_VOICE_CFG_VBIN_V2BIN);
+    bin[3] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN,
+                            NV_PAVS_VOICE_CFG_VBIN_V3BIN);
+    bin[4] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN,
+                            NV_PAVS_VOICE_CFG_VBIN_V4BIN);
+    bin[5] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN,
+                            NV_PAVS_VOICE_CFG_VBIN_V5BIN);
+    bin[6] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                            NV_PAVS_VOICE_CFG_FMT_V6BIN);
+    bin[7] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                            NV_PAVS_VOICE_CFG_FMT_V7BIN);
+
+    bool is_3d = allow_3d && (v < MCPX_HW_MAX_3D_VOICES) && !stereo;
+    uint16_t hrtf_handle = HRTF_NULL_HANDLE;
+    if (is_3d) {
+        hrtf_handle = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
+                                     NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
+    }
+    bool use_hrtf = is_3d && (hrtf_handle != HRTF_NULL_HANDLE);
+
+    if (use_hrtf) {
         bin[0] = d->vp.hrtf_submix[0];
         bin[1] = d->vp.hrtf_submix[1];
         bin[2] = d->vp.hrtf_submix[2];
         bin[3] = d->vp.hrtf_submix[3];
-        uint32_t vbin_word = voice_get_word(d, v, NV_PAVS_VOICE_CFG_VBIN);
-        bin[4] = extract_field(vbin_word, NV_PAVS_VOICE_CFG_VBIN_V4BIN);
-        bin[5] = extract_field(vbin_word, NV_PAVS_VOICE_CFG_VBIN_V5BIN);
-    } else {
-        uint32_t vbin_word = voice_get_word(d, v, NV_PAVS_VOICE_CFG_VBIN);
-        bin[0] = extract_field(vbin_word, NV_PAVS_VOICE_CFG_VBIN_V0BIN);
-        bin[1] = extract_field(vbin_word, NV_PAVS_VOICE_CFG_VBIN_V1BIN);
-        bin[2] = extract_field(vbin_word, NV_PAVS_VOICE_CFG_VBIN_V2BIN);
-        bin[3] = extract_field(vbin_word, NV_PAVS_VOICE_CFG_VBIN_V3BIN);
-        bin[4] = extract_field(vbin_word, NV_PAVS_VOICE_CFG_VBIN_V4BIN);
-        bin[5] = extract_field(vbin_word, NV_PAVS_VOICE_CFG_VBIN_V5BIN);
     }
-    bin[6] = extract_field(fmt_word, NV_PAVS_VOICE_CFG_FMT_V6BIN);
-    bin[7] = extract_field(fmt_word, NV_PAVS_VOICE_CFG_FMT_V7BIN);
-
-    uint32_t vola_word = voice_get_word(d, v, NV_PAVS_VOICE_TAR_VOLA);
-    uint32_t volb_word = voice_get_word(d, v, NV_PAVS_VOICE_TAR_VOLB);
-    uint32_t volc_word = voice_get_word(d, v, NV_PAVS_VOICE_TAR_VOLC);
 
     uint16_t vol[8];
-    vol[0] = extract_field(vola_word, NV_PAVS_VOICE_TAR_VOLA_VOLUME0);
-    vol[1] = extract_field(vola_word, NV_PAVS_VOICE_TAR_VOLA_VOLUME1);
-    vol[2] = extract_field(volb_word, NV_PAVS_VOICE_TAR_VOLB_VOLUME2);
-    vol[3] = extract_field(volb_word, NV_PAVS_VOICE_TAR_VOLB_VOLUME3);
-    vol[4] = extract_field(volc_word, NV_PAVS_VOICE_TAR_VOLC_VOLUME4);
-    vol[5] = extract_field(volc_word, NV_PAVS_VOICE_TAR_VOLC_VOLUME5);
+    vol[0] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA,
+                            NV_PAVS_VOICE_TAR_VOLA_VOLUME0);
+    vol[1] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA,
+                            NV_PAVS_VOICE_TAR_VOLA_VOLUME1);
+    vol[2] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB,
+                            NV_PAVS_VOICE_TAR_VOLB_VOLUME2);
+    vol[3] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB,
+                            NV_PAVS_VOICE_TAR_VOLB_VOLUME3);
+    vol[4] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC,
+                            NV_PAVS_VOICE_TAR_VOLC_VOLUME4);
+    vol[5] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC,
+                            NV_PAVS_VOICE_TAR_VOLC_VOLUME5);
 
-    vol[6] = (extract_field(volc_word,
-                            NV_PAVS_VOICE_TAR_VOLC_VOLUME6_B11_8) << 8) |
-             (extract_field(volb_word,
-                            NV_PAVS_VOICE_TAR_VOLB_VOLUME6_B7_4) << 4) |
-              extract_field(vola_word,
-                            NV_PAVS_VOICE_TAR_VOLA_VOLUME6_B3_0);
-    vol[7] = (extract_field(volc_word,
-                            NV_PAVS_VOICE_TAR_VOLC_VOLUME7_B11_8) << 8) |
-             (extract_field(volb_word,
-                            NV_PAVS_VOICE_TAR_VOLB_VOLUME7_B7_4) << 4) |
-              extract_field(vola_word,
-                            NV_PAVS_VOICE_TAR_VOLA_VOLUME7_B3_0);
+    vol[6] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC,
+                            NV_PAVS_VOICE_TAR_VOLC_VOLUME6_B11_8) << 8;
+    vol[6] |= voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB,
+                             NV_PAVS_VOICE_TAR_VOLB_VOLUME6_B7_4) << 4;
+    vol[6] |= voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA,
+                             NV_PAVS_VOICE_TAR_VOLA_VOLUME6_B3_0);
+    vol[7] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC,
+                            NV_PAVS_VOICE_TAR_VOLC_VOLUME7_B11_8) << 8;
+    vol[7] |= voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB,
+                             NV_PAVS_VOICE_TAR_VOLB_VOLUME7_B7_4) << 4;
+    vol[7] |= voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA,
+                             NV_PAVS_VOICE_TAR_VOLA_VOLUME7_B3_0);
 
     // FIXME: If phase negations means to flip the signal upside down
     //        we should modify volume of bin6 and bin7 here.
@@ -2188,7 +1490,7 @@ static void voice_process(MCPXAPUState *d,
     }
 
     if (voice_should_mute(v)) {
-        goto cleanup;
+        return;
     }
 
     int fmode = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC,
@@ -2204,131 +1506,52 @@ static void voice_process(MCPXAPUState *d,
         lpf = stereo ? (fmode == 1) : (fmode & 1);
     }
     if (lpf) {
-        /*
-         * Mono voices carry identical data in both channels
-         * (voice_get_samples mirrors ch0 into ch1), and both channels
-         * use the same FC register, so running the SVF twice computes
-         * the same output twice. Filter ch0 only and mirror the
-         * result — halves the SVF cost on the common mono-voice case.
-         */
-        int lpf_channels = stereo ? 2 : 1;
-        for (int ch = 0; ch < lpf_channels; ch++) {
+        for (int ch = 0; ch < 2; ch++) {
             // FIXME: Cutoff modulation via NV_PAVS_VOICE_CFG_ENV1_EF_FCSCALE
             int16_t fc = voice_get_mask(
-                d, v, NV_PAVS_VOICE_TAR_FCA + ch * 4,
+                d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
                 NV_PAVS_VOICE_TAR_FCA_FC0);
-            /*
-             * Cutoff was: clampf(pow(2, fc/4096.0), 0.003906f, 1.0f).
-             * Precomputed into g_lpf_fc_lut[65536] by apu_init_luts.
-             * Load replaces a double-precision pow + clamp per voice
-             * per channel per LPF-active frame.
-             */
-            float fc_f = g_lpf_fc_lut[(uint16_t)fc];
             uint16_t q = voice_get_mask(
-                d, v, NV_PAVS_VOICE_TAR_FCA + ch * 4,
+                d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
                 NV_PAVS_VOICE_TAR_FCA_FC1);
-            float q_f = clampf(q / (1.0 * 0x8000), 0.079407f, 1.0f);
             sv_filter *filter = &d->vp.filters[v].svf[ch];
-            setup_svf(filter, fc_f, q_f, F_LP);
+            if (svf_config_update(filter, fc, q)) {
+                float fc_f = clampf(pow(2, fc / 4096.0), 0.003906f, 1.0f);
+                float q_f = clampf(q / (1.0 * 0x8000), 0.079407f, 1.0f);
+                setup_svf(filter, fc_f, q_f, F_LP);
+            }
             for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
                 samples[i][ch] = run_svf(filter, samples[i][ch]);
-                samples[i][ch] = fminf(fmaxf(samples[i][ch], -1.0f), 1.0f);
-            }
-        }
-        if (!stereo) {
-            /* Keep the mono ch0 == ch1 invariant for HRTF/monitor. */
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-                samples[i][1] = samples[i][0];
+                samples[i][ch] = fmin(fmax(samples[i][ch], -1.0), 1.0);
             }
         }
     }
 
-    /*
-     * The VP HRTF is a hardware routing stage for 3D voices, not a host
-     * output-mode switch.  Keep it active for every headphone/speaker layout.
-     */
-    if (v < MCPX_HW_MAX_3D_VOICES) {
-        uint16_t hrtf_handle =
-            voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
-                           NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
-        if (hrtf_handle != HRTF_NULL_HANDLE) {
-            hrtf_filter_process(&d->vp.filters[v].hrtf, samples, samples);
-        }
+    float hrtf_ears[NUM_SAMPLES_PER_FRAME][2] = { 0 };
+    if (use_hrtf) {
+        hrtf_filter_process(&d->vp.filters[v].hrtf, samples, hrtf_ears);
     }
 
     // FIXME: ParaEQ
 
     for (int b = 0; b < 8; b++) {
-        float g = ea_value;
-        float hr;
-        if ((v < MCPX_HW_MAX_3D_VOICES) && (b < 4)) {
-            // FIXME: Not sure if submix/voice headroom factor in for HRTF
-            hr = 1 << d->vp.hrtf_headroom;
-            if (g_config.audio.use_dsp) {
-                g *= 0.65f;
-            }
-        } else {
-            hr = 1 << d->vp.submix_headroom[bin[b]];
-        }
-        g *= attenuate(vol[b])/hr;
-        /*
-         * A silent send (most of them) adds only zeros, and a mixbin,
-         * which starts at +0 and only accumulates, is never -0, so skipping
-         * it leaves the mixbin exactly as adding would.
-         */
-        if (g == 0.0f) {
+        if (is_3d && !use_hrtf && (b < 4)) {
             continue;
         }
-        *bins_written |= 1u << bin[b];
-#if XEMU_USE_VDSP && defined(__aarch64__)
-        /*
-         * dst[i] = samples[i][ch] * g + dst[i], fused: what vDSP_vsma
-         * computes on Apple Silicon (checked bit for bit), without a
-         * library call per send.
-         */
-        {
-            float *restrict dst = mixbins[bin[b]];
-            const int ch = b % channels;
+        unsigned int headroom = d->vp.submix_headroom[bin[b]] & 0x7u;
+        float hr = (float)(1u << headroom);
+        float g = ea_value * attenuate(vol[b]) / hr;
+        if (use_hrtf && (b < 4)) {
+            unsigned int ear = (unsigned int)(b >> 1);
             for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-                dst[i] = fmaf(samples[i][ch], g, dst[i]);
+                mixbins[bin[b]][i] += g * hrtf_ears[i][ear];
+            }
+        } else {
+            unsigned int sample_ch = (unsigned int)(b % channels);
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                mixbins[bin[b]][i] += g * samples[i][sample_ch];
             }
         }
-#elif XEMU_USE_VDSP
-        /*
-         * vDSP_vsma: dst[i*ds] = src[i*ss] * scalar + dst[i*ds].
-         * samples is [NUM_SAMPLES_PER_FRAME][2] interleaved stereo, so
-         * stride is 2 to pick out one channel. mixbins is linear, stride 1.
-         */
-        vDSP_vsma(&samples[0][b % channels], 2, &g,
-                  mixbins[bin[b]], 1, mixbins[bin[b]], 1,
-                  NUM_SAMPLES_PER_FRAME);
-#elif XEMU_USE_SSE_MIX
-        /*
-         * SSE2 equivalent of the Apple mix above: de-interleave
-         * one channel out of the stereo sample pairs with SHUFPS,
-         * multiply-accumulate into the mixbin. NUM_SAMPLES_PER_FRAME
-         * (32) is a multiple of 4, so no scalar tail.
-         */
-        {
-            const __m128 vg = _mm_set1_ps(g);
-            const int ch = b % channels;
-            float *dst = mixbins[bin[b]];
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i += 4) {
-                __m128 s01 = _mm_loadu_ps(&samples[i][0]);     /* L0 R0 L1 R1 */
-                __m128 s23 = _mm_loadu_ps(&samples[i + 2][0]); /* L2 R2 L3 R3 */
-                __m128 chv = ch == 0
-                    ? _mm_shuffle_ps(s01, s23, _MM_SHUFFLE(2, 0, 2, 0))
-                    : _mm_shuffle_ps(s01, s23, _MM_SHUFFLE(3, 1, 3, 1));
-                __m128 acc = _mm_loadu_ps(dst + i);
-                acc = _mm_add_ps(acc, _mm_mul_ps(chv, vg));
-                _mm_storeu_ps(dst + i, acc);
-            }
-        }
-#else
-        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            mixbins[bin[b]][i] += g*samples[i][b % channels];
-        }
-#endif
     }
 
     if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
@@ -2358,69 +1581,81 @@ static void voice_process(MCPXAPUState *d,
             g_dbg_voice_monitor >= 0 && g_dbg_voice_monitor == v;
         float g = 0.0f;
         for (int b = 0; b < 8; b++) {
-            if (bin[b] == mp_bin && !debug_isolation) {
+            if ((bin[b] == mp_bin && !debug_isolation) ||
+                (is_3d && !use_hrtf && (b < 4))) {
                 continue;
             }
-            float hr = 1 << d->vp.submix_headroom[bin[b]];
+            unsigned int headroom = d->vp.submix_headroom[bin[b]] & 0x7u;
+            float hr = (float)(1u << headroom);
             g = fmax(g, attenuate(vol[b]) / hr);
         }
         g *= ea_value;
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            sample_buf[i][0] += g*samples[i][0];
-            sample_buf[i][1] += g*samples[i][1];
+            sample_buf[i][0] += g * (use_hrtf ? hrtf_ears[i][0] : samples[i][0]);
+            sample_buf[i][1] += g * (use_hrtf ? hrtf_ears[i][1] : samples[i][1]);
         }
     }
-
-cleanup:
-    d->vp.filters[v].voice_buf = NULL;
 }
 
-static void get_voice_bin_src_dst(MCPXAPUState *d, int v,
+static void get_voice_bin_src_dst(MCPXAPUState *d, int v, bool allow_3d,
                                   uint32_t *src, uint32_t *dst, uint32_t *clr)
 {
     uint32_t src_v = 0;
     uint32_t dst_v = 0;
     uint32_t clr_v = 0;
 
-    /*
-     * All fields used here live in two voice registers; load each
-     * word once and bit-extract locally instead of up to 10
-     * voice_get_mask round trips per queued voice per frame (same
-     * batched pattern as voice_process).
-     */
-    uint32_t cfg_fmt = voice_get_word(d, v, NV_PAVS_VOICE_CFG_FMT);
-
-    bool multipass = extract_field(cfg_fmt, NV_PAVS_VOICE_CFG_FMT_MULTIPASS);
+    bool multipass = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                    NV_PAVS_VOICE_CFG_FMT_MULTIPASS);
     if (multipass) {
-        int mp_bin = extract_field(cfg_fmt,
-                                   NV_PAVS_VOICE_CFG_FMT_MULTIPASS_BIN);
-        bool clear_mix = extract_field(cfg_fmt,
-                                       NV_PAVS_VOICE_CFG_FMT_CLEAR_MIX);
+        int mp_bin = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                    NV_PAVS_VOICE_CFG_FMT_MULTIPASS_BIN);
+        bool clear_mix = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                        NV_PAVS_VOICE_CFG_FMT_CLEAR_MIX);
         src_v |= (1 << mp_bin);
         if (clear_mix) {
             clr_v |= (1 << mp_bin);
         }
     }
 
+    bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                 NV_PAVS_VOICE_CFG_FMT_STEREO);
+    bool is_3d = allow_3d && (v < MCPX_HW_MAX_3D_VOICES) && !stereo;
+    uint16_t hrtf_handle = HRTF_NULL_HANDLE;
+    if (is_3d) {
+        hrtf_handle = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
+                                     NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
+    }
+    bool use_hrtf = is_3d && (hrtf_handle != HRTF_NULL_HANDLE);
+
     int bin[8];
-    uint32_t cfg_vbin = voice_get_word(d, v, NV_PAVS_VOICE_CFG_VBIN);
-    if (v < MCPX_HW_MAX_3D_VOICES) {
+    if (use_hrtf) {
         bin[0] = d->vp.hrtf_submix[0];
         bin[1] = d->vp.hrtf_submix[1];
         bin[2] = d->vp.hrtf_submix[2];
         bin[3] = d->vp.hrtf_submix[3];
     } else {
-        bin[0] = extract_field(cfg_vbin, NV_PAVS_VOICE_CFG_VBIN_V0BIN);
-        bin[1] = extract_field(cfg_vbin, NV_PAVS_VOICE_CFG_VBIN_V1BIN);
-        bin[2] = extract_field(cfg_vbin, NV_PAVS_VOICE_CFG_VBIN_V2BIN);
-        bin[3] = extract_field(cfg_vbin, NV_PAVS_VOICE_CFG_VBIN_V3BIN);
+        bin[0] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN,
+                                NV_PAVS_VOICE_CFG_VBIN_V0BIN);
+        bin[1] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN,
+                                NV_PAVS_VOICE_CFG_VBIN_V1BIN);
+        bin[2] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN,
+                                NV_PAVS_VOICE_CFG_VBIN_V2BIN);
+        bin[3] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN,
+                                NV_PAVS_VOICE_CFG_VBIN_V3BIN);
     }
-    bin[4] = extract_field(cfg_vbin, NV_PAVS_VOICE_CFG_VBIN_V4BIN);
-    bin[5] = extract_field(cfg_vbin, NV_PAVS_VOICE_CFG_VBIN_V5BIN);
-    bin[6] = extract_field(cfg_fmt, NV_PAVS_VOICE_CFG_FMT_V6BIN);
-    bin[7] = extract_field(cfg_fmt, NV_PAVS_VOICE_CFG_FMT_V7BIN);
+    bin[4] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN,
+                            NV_PAVS_VOICE_CFG_VBIN_V4BIN);
+    bin[5] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN,
+                            NV_PAVS_VOICE_CFG_VBIN_V5BIN);
+    bin[6] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                            NV_PAVS_VOICE_CFG_FMT_V6BIN);
+    bin[7] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                            NV_PAVS_VOICE_CFG_FMT_V7BIN);
 
     for (int i = 0; i < 8; i++) {
+        if (is_3d && !use_hrtf && (i < 4)) {
+            continue;
+        }
         dst_v |= 1 << bin[i];
     }
 
@@ -2435,45 +1670,79 @@ static void get_voice_bin_src_dst(MCPXAPUState *d, int v,
     }
 }
 
-/*
- * One partition's share of a frame: its queue, summed in order. Only the
- * mix loop in voice_process stores non-zero values into mixbins, and it
- * records the bin in bins_written, so clearing last frame's bins leaves
- * all of them +0.
- */
-static void __attribute__((noinline))
-voice_worker_run(MCPXAPUState *d, VoiceWorker *w)
+static void *voice_worker_thread(void *arg)
 {
-    for (uint32_t m = w->bins_written; m; m &= m - 1) {
-        memset(w->mixbins[ctz32(m)], 0, sizeof(w->mixbins[0]));
-    }
-    w->bins_written = 0;
-    if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
-        memset(w->sample_buf, 0, sizeof(w->sample_buf));
-    }
-    for (int i = 0; i < w->queue_len; i++) {
-        voice_process(d, w->mixbins, &w->bins_written, w->sample_buf,
-                      w->queue[i].voice, w->queue[i].list);
-    }
+    MCPXAPUState *d = arg;
+    VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
+
+    rcu_register_thread();
+    qemu_mutex_lock(&vwd->lock);
+
+    int worker_id = ctz64(vwd->workers_pending);
+    VoiceWorker *self = &d->vp.voice_work_dispatch.workers[worker_id];
+    self->queue_len = 0;
+
+    do {
+        int64_t start_time = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+        g_dbg.vp.workers[worker_id].num_voices = self->queue_len;
+
+        if (self->queue_len) {
+            qemu_mutex_unlock(&vwd->lock);
+
+            // Process queued voices
+            memset(self->mixbins, 0, sizeof(self->mixbins));
+            if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
+                memset(self->sample_buf, 0, sizeof(self->sample_buf));
+            }
+            for (int i = 0; i < self->queue_len; i++) {
+                voice_process(d, self->mixbins, self->sample_buf,
+                              self->queue[i].voice, self->queue[i].list,
+                              self->queue[i].allow_3d);
+            }
+
+            qemu_mutex_lock(&vwd->lock);
+
+            // Add voice contributions
+            for (int b = 0; b < NUM_MIXBINS; b++) {
+                for (int s = 0; s < NUM_SAMPLES_PER_FRAME; s++) {
+                    vwd->mixbins[b][s] += self->mixbins[b][s];
+                }
+            }
+            if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
+                for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                    d->vp.sample_buf[i][0] += self->sample_buf[i][0];
+                    d->vp.sample_buf[i][1] += self->sample_buf[i][1];
+                }
+            }
+
+            self->queue_len = 0;
+        }
+
+        vwd->workers_pending &= ~(1 << worker_id);
+        if (!vwd->workers_pending) {
+            qemu_cond_signal(&vwd->work_finished);
+        }
+
+        int64_t end_time = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+        g_dbg.vp.workers[worker_id].time_us = end_time - start_time;
+
+        qemu_cond_wait(&vwd->work_pending, &vwd->lock);
+    } while (!vwd->workers_should_exit);
+
+    qemu_mutex_unlock(&vwd->lock);
+    rcu_unregister_thread();
+    return NULL;
 }
 
-static void voice_work_enqueue(MCPXAPUState *d, int v, int list)
+static void voice_work_enqueue(MCPXAPUState *d, int v, int list, bool allow_3d)
 {
     VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
 
-    if (__builtin_expect(vwd->queue_len >= ARRAY_SIZE(vwd->queue), 0)) {
-        static bool warned;
-        if (!qatomic_xchg(&warned, true)) {
-            fprintf(stderr, "mcpx apu: more than %d active voices in one "
-                    "frame (a voice list loops or lists share a voice); the "
-                    "rest skipped (reported once per run)\n",
-                    MCPX_HW_MAX_VOICES);
-        }
-        return;
-    }
+    assert(vwd->queue_len < ARRAY_SIZE(vwd->queue));
     vwd->queue[vwd->queue_len++] = (VoiceWorkItem){
         .voice = v,
         .list = list,
+        .allow_3d = allow_3d,
     };
 }
 
@@ -2484,47 +1753,47 @@ static void voice_work_schedule(MCPXAPUState *d)
     bool group = false;
     uint32_t dirty = 0;
 
+    // To simplify submix scheduling, voices are grouped by DirectSound's
+    // multipass layout:
+    //
+    // - MP bin is constant
+    // - MP voice always clears MP bin
+    // - MP source voices are ordered consecutively in voice lists
+    //
+    // Hardware takes any bin, so a frame that departs from this runs all its
+    // voices in list order on one worker.
+    bool serial = false;
     for (int i = 0; i < vwd->queue_len; i++) {
         uint32_t src, dst, clr;
-        get_voice_bin_src_dst(d, vwd->queue[i].voice, &src, &dst, &clr);
-
-        // TODO: To simplify submix scheduling, we make a few assumptions based
-        // on Xbox software observations. However, the configurability of
-        // multipass sources suggests the hardware may not be so strict. We'll
-        // defer making this more robust for now.
-        //
-        // We currently assume that:
-        //
-        // - MP bin is constant
-        // - MP voice always clears MP bin
-        // - MP source voices are ordered consecutively in voice lists
-        //
-        // A guest that breaks them gets misgrouped multipass audio, not an
-        // abort: only the partition grouping below depends on them.
-        if ((src && src != MULTIPASS_BIN_MASK) ||
-            (src && clr != MULTIPASS_BIN_MASK) ||
+        get_voice_bin_src_dst(d, vwd->queue[i].voice,
+                              vwd->queue[i].allow_3d, &src, &dst, &clr);
+        if ((src && (src != MULTIPASS_BIN_MASK || clr != MULTIPASS_BIN_MASK)) ||
             (!src && !(dst & MULTIPASS_BIN_MASK) &&
              (dirty & MULTIPASS_BIN_MASK))) {
-            static bool warned;
-            if (!qatomic_xchg(&warned, true)) {
-                fprintf(stderr, "mcpx apu: multipass voice layout this "
-                        "emulation doesn't group (voice %d: src 0x%x dst 0x%x "
-                        "clr 0x%x; reported once per run)\n",
-                        vwd->queue[i].voice, src, dst, clr);
-            }
+            serial = true;
         }
+        dirty = (dirty & ~clr) | dst;
+    }
+    dirty = 0;
 
-        if ((dst & MULTIPASS_BIN_MASK) & ~dirty) {
+    for (int i = 0; i < vwd->queue_len; i++) {
+        uint32_t src, dst, clr;
+        get_voice_bin_src_dst(d, vwd->queue[i].voice,
+                              vwd->queue[i].allow_3d, &src, &dst, &clr);
+
+        if (serial) {
+            group = true;
+        } else if ((dst & MULTIPASS_BIN_MASK) & ~dirty) {
             group = true;
         }
 
-        // Assign voice to a partition
+        // Assign voice to worker
         VoiceWorker *worker = &vwd->workers[next_worker_to_schedule];
         worker->queue[worker->queue_len++] = vwd->queue[i];
         vwd->workers_pending |= 1 << next_worker_to_schedule;
 
         dirty = (dirty & ~clr) | dst;
-        if (clr & MULTIPASS_BIN_MASK) {
+        if ((clr & MULTIPASS_BIN_MASK) && !serial) {
             group = false;
         }
 
@@ -2548,98 +1817,13 @@ static bool any_queued_voice_locked(MCPXAPUState *d)
     return false;
 }
 
-/*
- * How long one voice may stay locked before a realtime frame stops waiting
- * for it. A guest holds a lock across a few MMIO writes, so a voice locked
- * this long has most likely lost its release (one that named another
- * voice: locks are keyed on FECV), and waiting on stops the APU, and with
- * it any game that waits for audio, for good. Timed per voice from when it
- * became locked, so a burst of lock/update/release sequences never trips
- * it, and the time the VM spends paused doesn't count (the stamps are
- * cleared at every resume). A voice released this way is suspect until
- * the guest releases it by name, and its next locks get the short wait: a
- * guest that loses every release of a voice would otherwise stall each
- * frame that meets one of its locks for the full wait.
- */
-#define VOICE_UNLOCK_WAIT_NS (100 * SCALE_MS)
-#define VOICE_SUSPECT_WAIT_NS (2 * SCALE_MS)
-
-/* Release the queued voices locked too long; true while any stays locked. */
-static bool release_stale_voice_locks(MCPXAPUState *d)
-{
-    VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    bool waiting = false;
-    static bool warned;
-
-    for (int i = 0; i < vwd->queue_len; i++) {
-        uint16_t v = vwd->queue[i].voice;
-        if (!is_voice_locked(d, v)) {
-            continue;
-        }
-        if (!d->vp.lock_since_ns[v]) {
-            /* Locked before a load or a pause: time it from now */
-            d->vp.lock_since_ns[v] = now;
-        }
-        uint64_t bit = 1ULL << (v % 64);
-        bool suspect = d->vp.lock_suspect[v / 64] & bit;
-        if (now - d->vp.lock_since_ns[v] <
-            (suspect ? VOICE_SUSPECT_WAIT_NS : VOICE_UNLOCK_WAIT_NS)) {
-            waiting = true;
-            continue;
-        }
-        if (!qatomic_xchg(&warned, true)) {
-            fprintf(stderr,
-                    "mcpx apu: voice %u locked for over %d ms; released "
-                    "(reported once per run)\n",
-                    v, (int)(VOICE_UNLOCK_WAIT_NS / SCALE_MS));
-        }
-        voice_lock_locked(d, v, false);
-        d->vp.lock_suspect[v / 64] |= bit;
-    }
-    return waiting;
-}
-
-/*
- * Sum the partitions that ran, in partition order, into the frame's
- * mixbins, which arrive zeroed (se_frame): a fixed float order. A bin a
- * partition never wrote is +0, and adding +0 changes nothing: a mixbin
- * starts at +0 and only accumulates, so it is never -0 (voice_process
- * skips silent sends on the same grounds).
- */
-static void voice_work_combine(MCPXAPUState *d,
-                               float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
-                               uint64_t ran)
-{
-    VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
-
-    for (int w = 0; w < vwd->num_workers; w++) {
-        if (!(ran & (1ULL << w))) {
-            continue;
-        }
-        VoiceWorker *worker = &vwd->workers[w];
-        for (uint32_t m = worker->bins_written; m; m &= m - 1) {
-            int b = ctz32(m);
-            float_accumulate(mixbins[b], worker->mixbins[b],
-                             NUM_SAMPLES_PER_FRAME);
-        }
-        if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
-            float_accumulate((float *)d->vp.sample_buf,
-                             (float *)worker->sample_buf,
-                             NUM_SAMPLES_PER_FRAME * 2);
-        }
-    }
-}
-
 static void
 voice_work_dispatch(MCPXAPUState *d,
                     float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
     VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
 
-    /* Times for the Audio debug window, only while it reads them */
-    bool timed = g_dbg_snapshot;
-    int64_t start_time = timed ? qemu_clock_get_us(QEMU_CLOCK_REALTIME) : 0;
+    int64_t start_time = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
 
     while (true) {
         if (qatomic_read(&d->pause_requested)) {
@@ -2647,117 +1831,79 @@ voice_work_dispatch(MCPXAPUState *d,
             return;
         }
 
-        /*
-         * Deterministic mode runs frames with the vCPU parked, so a voice
-         * the guest has locked cannot be unlocked here; the tick checks
-         * first (mcpx_apu_vp_frame_would_block) and retries later instead.
-         */
-        if (d->det.enabled || !any_queued_voice_locked(d) ||
-            !release_stale_voice_locks(d)) {
+        if (!any_queued_voice_locked(d)) {
             break;
         }
 
-        d->vp.unlock_waiter = true;
         qemu_cond_timedwait(&d->cond, &d->lock, 1);
-        d->vp.unlock_waiter = false;
     }
 
-    /*
-     * Each partition's share runs here, in partition order, then
-     * voice_work_combine sums them in that order: the float result
-     * depends on the partition count alone, not on threads or the host.
-     * Voice worker threads used to run the partitions, but a frame's
-     * voices are tens of microseconds of work, less than their wake-ups
-     * and hand-off cost while the frame thread waited for them holding
-     * d->lock, which vp_write takes on the vCPU.
-     */
+    qemu_mutex_lock(&vwd->lock);
+
     if (vwd->queue_len) {
+        memset(vwd->mixbins, 0, sizeof(vwd->mixbins));
+
+        // Signal workers and wait for completion
         voice_work_schedule(d);
-        uint64_t ran = vwd->workers_pending;
-        int64_t t = start_time;
-        /* ram_oob_dropped: the tick holds the BQL; drop, don't take it */
-        d->det.voices_inline = d->det.enabled;
-        for (int w = 0; w < vwd->num_workers; w++) {
-            VoiceWorker *worker = &vwd->workers[w];
-            g_dbg.vp.workers[w].num_voices = worker->queue_len;
-            if (ran & (1ULL << w)) {
-                voice_worker_run(d, worker);
-                worker->queue_len = 0;
-            }
-            if (timed) {
-                int64_t t1 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-                g_dbg.vp.workers[w].time_us = t1 - t;
-                t = t1;
+        qemu_cond_broadcast(&vwd->work_pending);
+        qemu_cond_wait(&vwd->work_finished, &vwd->lock);
+        assert(!vwd->workers_pending);
+        vwd->queue_len = 0;
+
+        // Add voice contributions
+        for (int b = 0; b < NUM_MIXBINS; b++) {
+            for (int s = 0; s < NUM_SAMPLES_PER_FRAME; s++) {
+                mixbins[b][s] += vwd->mixbins[b][s];
             }
         }
-        d->det.voices_inline = false;
-        vwd->workers_pending = 0;
-        vwd->queue_len = 0;
-        voice_work_combine(d, mixbins, ran);
     }
 
-    if (timed) {
-        int64_t end_time = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-        g_dbg.vp.total_worker_time_us = end_time - start_time;
-    }
+    int64_t end_time = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    g_dbg.vp.total_worker_time_us = end_time - start_time;
+
+    qemu_mutex_unlock(&vwd->lock);
 }
 
 static void voice_work_init(MCPXAPUState *d)
 {
     VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
 
-    /*
-     * Which voices one partition sums together changes the float result,
-     * so the default count is fixed, never taken from the host: the same
-     * 4 in both modes, so a realtime frame mixes exactly as the
-     * deterministic one does.
-     */
-    int num_workers = g_config.audio.vp.num_workers ?: 4;
+    int num_workers = g_config.audio.vp.num_workers ?: SDL_GetNumLogicalCPUCores();
     vwd->num_workers = MAX(1, MIN(num_workers, MAX_VOICE_WORKERS));
     vwd->workers = g_malloc0_n(vwd->num_workers, sizeof(VoiceWorker));
+    vwd->workers_should_exit = false;
     vwd->workers_pending = 0;
     vwd->queue_len = 0;
 
     g_dbg.vp.num_workers = vwd->num_workers;
+
+    qemu_mutex_init(&vwd->lock);
+    qemu_mutex_lock(&vwd->lock);
+    qemu_cond_init(&vwd->work_pending);
+    qemu_cond_init(&vwd->work_finished);
+    for (int i = 0; i < vwd->num_workers; i++) {
+        vwd->workers_pending |= 1 << i;
+        qemu_thread_create(&vwd->workers[i].thread, "mcpx.voice_worker",
+                           voice_worker_thread, d, QEMU_THREAD_JOINABLE);
+    }
+    qemu_cond_wait(&vwd->work_finished, &vwd->lock);
+    assert(!vwd->workers_pending);
+    qemu_mutex_unlock(&vwd->lock);
 }
 
 static void voice_work_finalize(MCPXAPUState *d)
 {
     VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
 
+    qemu_mutex_lock(&vwd->lock);
+    vwd->workers_should_exit = true;
+    qemu_cond_broadcast(&vwd->work_pending);
+    qemu_mutex_unlock(&vwd->lock);
+    for (int i = 0; i < vwd->num_workers; i++) {
+        qemu_thread_join(&vwd->workers[i].thread);
+    }
     g_free(vwd->workers);
     vwd->workers = NULL;
-}
-
-/*
- * Deterministic mode: would the next frame queue an active voice the guest
- * has locked? The same walk as mcpx_apu_vp_frame, read-only. Realtime
- * frames wait for the unlock (voice_work_dispatch); the deterministic tick
- * cannot, because the guest is parked while it runs, so it retries later.
- */
-bool mcpx_apu_vp_frame_would_block(MCPXAPUState *d)
-{
-    if (!(qatomic_read(&d->vp.voice_locked[0]) |
-          qatomic_read(&d->vp.voice_locked[1]) |
-          qatomic_read(&d->vp.voice_locked[2]) |
-          qatomic_read(&d->vp.voice_locked[3]))) {
-        return false;
-    }
-
-    for (int list = 0; list < 3; list++) {
-        uint32_t v = qatomic_read(&d->regs[voice_list_regs[list].top]);
-        for (int i = 0; v != 0xFFFF && v < MCPX_HW_MAX_VOICES &&
-                        i < MCPX_HW_MAX_VOICES; i++) {
-            if (voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                               NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE) &&
-                is_voice_locked(d, v)) {
-                return true;
-            }
-            v = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
-                               NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
-        }
-    }
-    return false;
 }
 
 void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
@@ -2771,74 +1917,41 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
         current = voice_list_regs[list].current;
         next = voice_list_regs[list].next;
 
-        /*
-         * Guest MMIO can read these indices concurrently via
-         * mcpx_apu_read (which does qatomic_read). Use paired qatomic_*
-         * here so visibility is well-defined on weak-ordering hosts.
-         */
-        qatomic_set(&d->regs[current], qatomic_read(&d->regs[top]));
-        DPRINTF("list %d current voice %d\n", list,
-                qatomic_read(&d->regs[current]));
+        d->regs[current] = d->regs[top];
+        DPRINTF("list %d current voice %d\n", list, d->regs[current]);
 
-        for (int i = 0; qatomic_read(&d->regs[current]) != 0xFFFF; i++) {
+        for (int i = 0; d->regs[current] != 0xFFFF; i++) {
             /* Make sure not to get stuck... */
             if (i >= MCPX_HW_MAX_VOICES) {
                 DPRINTF("Voice list contains invalid entry!\n");
                 break;
             }
 
-            uint16_t v = (uint16_t)qatomic_read(&d->regs[current]);
-            /*
-             * The handle comes out of guest RAM (NEXT_VOICE_HANDLE) and
-             * is only known to be 16-bit wide; anything >=
-             * MCPX_HW_MAX_VOICES would trip the assert in voice_process
-             * / is_voice_locked, i.e. a guest-triggerable abort. Stop
-             * the walk instead: the rest of this list is unreachable
-             * because the link that produced the bad handle is the only
-             * way to the entries behind it.
-             *
-             * Report it on stderr rather than through DPRINTF, which
-             * expands to nothing unless DEBUG_MCPX is defined (it is
-             * not, in any shipped build - apu_int.h), and not through
-             * qemu_log_mask(LOG_GUEST_ERROR), which is inert unless the
-             * user passes -d guest_errors (qemu_loglevel starts 0 and
-             * xemu's UI never sets it). Rate-limited to once per run: a
-             * guest that produces this can produce it every frame. Only
-             * the APU frame thread runs this loop, so the plain static
-             * flag needs no atomics.
-             */
-            if (v >= MCPX_HW_MAX_VOICES) {
-                static bool warned;
-                if (!warned) {
-                    warned = true;
-                    fprintf(stderr,
-                            "mcpx apu: voice list %d contains out-of-range "
-                            "handle %u (max %d); stopping the walk "
-                            "(reported once per run)\n",
-                            list, (unsigned)v, MCPX_HW_MAX_VOICES - 1);
-                }
-                break;
-            }
-            qatomic_set(&d->regs[next],
-                        voice_get_mask(d, v,
-                                       NV_PAVS_VOICE_TAR_PITCH_LINK,
-                                       NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE));
+            uint16_t v = d->regs[current];
+            d->regs[next] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                               NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
             if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
                 fe_method(d, SE2FE_IDLE_VOICE, v);
             } else {
-                voice_work_enqueue(d, v, list);
+                voice_work_enqueue(d, v, list, voice_list_regs[list].allow_3d);
             }
-            qatomic_set(&d->regs[current], qatomic_read(&d->regs[next]));
+            d->regs[current] = d->regs[next];
         }
     }
     voice_work_dispatch(d, mixbins);
 
+    for (int b = 0; b < NUM_MIXBINS; b++) {
+        for (int s = 0; s < NUM_SAMPLES_PER_FRAME; s++) {
+            mixbins[b][s] = clampf(mixbins[b][s], -1.0f, 1.0f);
+        }
+    }
+
     if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
         /* Mix all voices together to hear any audible voice */
         int16_t isamp[NUM_SAMPLES_PER_FRAME * 2];
-        float_to_s16_array((float *)d->vp.sample_buf, isamp,
-                           NUM_SAMPLES_PER_FRAME * 2);
+        mcpx_apu_float_to_short_array((const float *)d->vp.sample_buf, isamp,
+                                      NUM_SAMPLES_PER_FRAME * 2);
         int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             d->monitor.frame_buf[off + i][0] += isamp[2*i];
@@ -2852,102 +1965,23 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
 
 void mcpx_apu_vp_init(MCPXAPUState *d)
 {
-    apu_init_luts();
+    static bool table_initialized = false;
+    if (!table_initialized) {
+        for (int vol = 0; vol < 4095; vol++) {
+            s_attenuation_table[vol] = powf(10.0f, vol / (64.0f * -20.0f));
+        }
+        s_attenuation_table[4095] = 0.0f;
+        lagrange_tables_init();
+        table_initialized = true;
+    }
     voice_work_init(d);
 }
 
 void mcpx_apu_vp_finalize(MCPXAPUState *d)
 {
     voice_work_finalize(d);
-}
-
-/*
- * Deterministic-mode savestates (apu.c, mcpx-apu/history): what a voice
- * carries from frame to frame besides guest RAM, so that a load continues
- * exactly where a run past the save goes on.
- */
-const VMStateDescription vmstate_vp_voice_history = {
-    .name = "mcpx-apu/voice-history",
-    .version_id = 1,
-    .minimum_version_id = 1,
-    .fields = (const VMStateField[]) {
-        VMSTATE_INT32(src.channels, MCPXAPUVoiceFilter),
-        VMSTATE_BOOL(src.dirty, MCPXAPUVoiceFilter),
-        VMSTATE_BUFFER_UNSAFE(src.last_value, MCPXAPUVoiceFilter, 0,
-                              sizeof(float) * 2),
-        VMSTATE_BUFFER_UNSAFE(src.last_ratio, MCPXAPUVoiceFilter, 0,
-                              sizeof(double)),
-        VMSTATE_BUFFER_UNSAFE(src.last_position, MCPXAPUVoiceFilter, 0,
-                              sizeof(double)),
-        VMSTATE_INT64(src.saved_frames, MCPXAPUVoiceFilter),
-        VMSTATE_INT32(src.saved_offset, MCPXAPUVoiceFilter),
-        VMSTATE_BUFFER_UNSAFE(resample_buf, MCPXAPUVoiceFilter, 0,
-                              sizeof(float) * NUM_SAMPLES_PER_FRAME * 2),
-        VMSTATE_BUFFER_UNSAFE(svf_save, MCPXAPUVoiceFilter, 0,
-                              sizeof(float) * 2 * 8),
-        VMSTATE_INT32_ARRAY(svf_op_save, MCPXAPUVoiceFilter, 2),
-        VMSTATE_INT32(hrtf.buf_pos, MCPXAPUVoiceFilter),
-        VMSTATE_BUFFER_UNSAFE(hrtf.ch, MCPXAPUVoiceFilter, 0,
-                              sizeof(((HrtfFilter *)0)->ch)),
-        VMSTATE_BUFFER_UNSAFE(hrtf.itd_cur, MCPXAPUVoiceFilter, 0,
-                              sizeof(float)),
-        VMSTATE_BUFFER_UNSAFE(hrtf.itd_tar, MCPXAPUVoiceFilter, 0,
-                              sizeof(float)),
-        VMSTATE_END_OF_LIST()
-    },
-};
-
-static float *svf_output(sv_filter *sv, int op)
-{
-    switch (op) {
-    case 1: return &sv->l;
-    case 2: return &sv->h;
-    case 3: return &sv->b;
-    case 4: return &sv->n;
-    case 5: return &sv->p;
-    default: return NULL;
-    }
-}
-
-void mcpx_apu_vp_history_pre_save(MCPXAPUState *d)
-{
-    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
-        MCPXAPUVoiceFilter *f = &d->vp.filters[v];
-
-        f->src.saved_offset = f->src.saved_data ?
-            (int32_t)(f->src.saved_data - f->resample_buf) : -1;
-        for (int ch = 0; ch < 2; ch++) {
-            sv_filter *sv = &f->svf[ch];
-            float vals[8] = { sv->f, sv->q, sv->qnrm, sv->h,
-                              sv->b, sv->l, sv->p, sv->n };
-            memcpy(f->svf_save[ch], vals, sizeof(vals));
-            f->svf_op_save[ch] = 0;
-            for (int op = 1; op <= 5; op++) {
-                if (sv->op == svf_output(sv, op)) {
-                    f->svf_op_save[ch] = op;
-                }
-            }
-        }
-    }
-}
-
-void mcpx_apu_vp_history_post_load(MCPXAPUState *d)
-{
-    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
-        MCPXAPUVoiceFilter *f = &d->vp.filters[v];
-        int off = f->src.saved_offset;
-
-        f->voice = v;
-        f->src.saved_data = off >= 0 &&
-            off <= (int)ARRAY_SIZE(f->resample_buf) ?
-            f->resample_buf + off : NULL;
-        for (int ch = 0; ch < 2; ch++) {
-            sv_filter *sv = &f->svf[ch];
-            const float *x = f->svf_save[ch];
-            sv->f = x[0]; sv->q = x[1]; sv->qnrm = x[2]; sv->h = x[3];
-            sv->b = x[4]; sv->l = x[5]; sv->p = x[6]; sv->n = x[7];
-            sv->op = svf_output(sv, f->svf_op_save[ch]);
-        }
+    for (int v = 0; v < ARRAY_SIZE(d->vp.filters); v++) {
+        voice_resample_reset(&d->vp.filters[v]);
     }
 }
 
@@ -2956,28 +1990,16 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     d->vp.ssl_base_page = 0;
     d->vp.hrtf_headroom = 0;
     memset(d->vp.ssl, 0, sizeof(d->vp.ssl));
-    memset(d->vp.hrtf_submix, 0, sizeof(d->vp.hrtf_submix));
+    d->vp.hrtf_submix[0] = 0;
+    d->vp.hrtf_submix[1] = 1;
+    d->vp.hrtf_submix[2] = 2;
+    d->vp.hrtf_submix[3] = 3;
     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
     memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
-    memset(d->vp.lock_since_ns, 0, sizeof(d->vp.lock_since_ns));
-    memset(d->vp.lock_suspect, 0, sizeof(d->vp.lock_suspect));
     for (int v = 0; v < ARRAY_SIZE(d->vp.filters); v++) {
+        voice_resample_reset(&d->vp.filters[v]);
+        mcpx_apu_adpcm_cache_reset(&d->vp.filters[v].adpcm_cache);
         hrtf_filter_init(&d->vp.filters[v].hrtf);
-    }
-
-    if (d->det.enabled) {
-        /*
-         * Deterministic mode: nothing below is in the savestate, so a load
-         * must not inherit it from whatever ran before; start as a fresh
-         * process does.
-         */
-        for (int v = 0; v < ARRAY_SIZE(d->vp.filters); v++) {
-            MCPXAPUVoiceFilter *f = &d->vp.filters[v];
-            linear_src_reset(&f->src, 0);
-            memset(f->resample_buf, 0, sizeof(f->resample_buf));
-            memset(f->svf, 0, sizeof(f->svf));
-            memset(&f->adpcm, 0, sizeof(f->adpcm));
-        }
-        memset(&d->vp.hrtf, 0, sizeof(d->vp.hrtf));
+        memset(d->vp.filters[v].svf, 0, sizeof(d->vp.filters[v].svf));
     }
 }

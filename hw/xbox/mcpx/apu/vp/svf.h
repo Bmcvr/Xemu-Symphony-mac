@@ -11,10 +11,8 @@
 #define SVF_H
 
 #include <math.h>
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
+#include <stdint.h>
+#include <stdbool.h>
 
 #define flush_to_zero(x) x
 
@@ -40,7 +38,21 @@ typedef struct {
     float p;     // peaking output (allpass with resonance)
     float n;     // notch output
     float *op;   // pointer to output value
+    int16_t config_fc;
+    uint16_t config_q;
+    bool config_valid;
 } sv_filter;
+
+static inline bool svf_config_update(sv_filter *sv, int16_t fc, uint16_t q)
+{
+    if (sv->config_valid && sv->config_fc == fc && sv->config_q == q) {
+        return false;
+    }
+    sv->config_fc = fc;
+    sv->config_q = q;
+    sv->config_valid = true;
+    return true;
+}
 
 /* Store data in SVF struct, takes the sampling frequency, cutoff frequency
    and Q, and fills in the structure passed */
@@ -50,46 +62,25 @@ static inline void setup_svf(sv_filter *sv, float fs, float fc, float q, int t) 
     sv->q = 2.0f * cos(pow(q, 0.1f) * M_PI * 0.5f);
 */
 static inline void setup_svf(sv_filter *sv, float fc, float q, int t) {
-    float *expected_op;
-    switch(t) {
-    case F_LP:
-        expected_op = &(sv->l);
-        break;
-    case F_HP:
-        expected_op = &(sv->h);
-        break;
-    case F_BP:
-        expected_op = &(sv->b);
-        break;
-    case F_BR:
-        expected_op = &(sv->n);
-        break;
-    default:
-        expected_op = &(sv->p);
-    }
-
-    /*
-     * Skip the sqrtf + store dance when fc, q, and filter-type are
-     * unchanged from the prior setup. vp.c calls this per voice per
-     * channel per LPF-active frame; fc / q come from voice TAR
-     * registers that only change on guest writes, so the common case
-     * re-uses the previous coefficients. sv->op is NULL on the first
-     * call (sv_filter is zero-initialized), so the initial seed
-     * always takes the full path.
-     */
-    if (sv->op == expected_op && sv->f == fc && sv->q == q) {
-        return;
-    }
-
     sv->f = fc;
     sv->q = q;
-    /*
-     * sqrtf + float literals so the compiler emits fsqrt on a S-reg
-     * instead of round-tripping through a D-reg. No precision change
-     * that matters at 8-bit voice quantization.
-     */
-    sv->qnrm = sqrtf(sv->q * 0.5f + 0.01f);
-    sv->op = expected_op;
+    sv->qnrm = sqrt(sv->q/2.0+0.01);
+    switch(t) {
+    case F_LP:
+        sv->op = &(sv->l);
+        break;
+    case F_HP:
+        sv->op = &(sv->h);
+        break;
+    case F_BP:
+        sv->op = &(sv->b);
+        break;
+    case F_BR:
+        sv->op = &(sv->n);
+        break;
+    default:
+        sv->op = &(sv->p);
+    }
 }
 
 /* Run one sample through the SV filter. Filter is by andy@vellocet */

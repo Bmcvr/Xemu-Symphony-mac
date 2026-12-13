@@ -443,3 +443,4 @@ static inline void hle_freeverb_process_subframe(
 }
 
 #endif /* HW_XBOX_MCPX_APU_DSP_HLE_FREEVERB_H */
+

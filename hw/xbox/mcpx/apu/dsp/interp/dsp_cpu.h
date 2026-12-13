@@ -2,6 +2,7 @@
  * DSP56300 emulator
  *
  * Copyright (c) 2015 espes
+ * Copyright (c) 2026 Will Bonnett
  *
  * Adapted from Hatari DSP M56001 emulation
  * (C) 2003-2008 ARAnyM developer team
@@ -44,10 +45,42 @@ typedef struct dsp_interrupt_s {
 } dsp_interrupt_t;
 
 typedef struct dsp_core_s dsp_core_t;
+typedef struct dsp_decoded_op_s dsp_decoded_op_t;
+typedef void (*dsp_exec_fn_t)(dsp_core_t *dsp, const dsp_decoded_op_t *op);
+
+struct dsp_decoded_op_s {
+    dsp_exec_fn_t handler;                 /* 8 bytes: Top-level handler or fused PM engine */
+    void (*alu_handler)(dsp_core_t *dsp);  /* 8 bytes: Direct pointer to opcodes_alu function */
+    uint32_t imm_val;                      /* 4 bytes: Sign-extended 24-bit imm or address */
+    uint8_t  ea_mode;                      /* 1 byte : (cur_inst >> 8) & 0x3F */
+    uint8_t  inst_len;                     /* 1 byte : Instruction word length (1 or 2) */
+    uint8_t  instr_cycle;                  /* 1 byte : Cycle cost */
+    uint8_t  mem_space;                    /* 1 byte : Memory space flag */
+    uint8_t  reg_src1;                     /* 1 byte : Pre-decoded source register index */
+    uint8_t  reg_src2;                     /* 1 byte : Pre-decoded source register 2 */
+    uint8_t  reg_dst1;                     /* 1 byte : Pre-decoded destination register index */
+    uint8_t  reg_dst2;                     /* 1 byte : Pre-decoded destination register 2 */
+    uint8_t  flags;                        /* 1 byte : Status flags */
+    uint8_t  bit_index;                    /* 1 byte : Pre-extracted bit index */
+    uint16_t reserved;                     /* 2 bytes: Explicit padding */
+};
+
+_Static_assert(sizeof(dsp_decoded_op_t) == 32, "dsp_decoded_op_t must be exactly 32 bytes");
+
+#define DSP_OP_FLAG_VALID        (1 << 0)
+#define DSP_OP_FLAG_PARALLEL     (1 << 1)
+#define DSP_OP_FLAG_IMMUTABLE    (1 << 2)
 
 struct dsp_core_s {
     bool is_gp;
+    bool is_idle;
     uint32_t cycle_count;
+    uint32_t spin_count;
+    uint32_t last_spin_pc;
+    uint32_t last_hbar_poll_pc;
+    uint32_t last_hbar_poll_cycle;
+    uint32_t mem_write_gen;
+    uint32_t last_hbar_write_gen;
 
     /* DSP instruction Cycle counter */
     uint16_t instr_cycle;
@@ -59,94 +92,31 @@ struct dsp_core_s {
     /* stack[0=ssh], stack[1=ssl] */
     uint32_t stack[2][16];
 
-    /*
-     * JIT-hot scalars. These MUST stay ahead of the memory arrays:
-     * the ARM64 JIT addresses them as [x19, #offsetof] and the
-     * unscaled-immediate window is 4095 bytes for LDRB/STRB, 8190
-     * for LDRH/STRH and 16380 for LDR/STR (word). Past those the
-     * emitters synthesize a two-instruction ADD+access sequence for
-     * every reference. dsp56k_jit_arm64.c asserts the bounds at
-     * build time; dsp_state_diff()'s range table is cut from the
-     * adjacency below and must be re-cut with any reordering here.
-     */
-
-    /* Misc */
-    uint32_t loop_rep;      /* executing rep ? */
-    uint32_t pc_on_rep;     /* True if PC is on REP instruction */
-
-    /* Interruptions (interrupt_state, interrupt_counter and
-     * interrupt_pipeline_count live in the exit word below) */
-    uint16_t interrupt_instr_fetch;        /* vector of the current interrupt */
-    uint16_t interrupt_save_pc;        /* save next pc value before interrupt */
-    uint16_t interrupt_ipl_to_raise;     /* save the IPL level to save in the SR register */
-    int16_t interrupt_ipl[4];
-    uint16_t interrupt_is_pending[4];
-
-    /* Instructions per second */
-    uint32_t num_inst;
-
-    /* Length of current instruction */
-    uint32_t cur_inst_len; /* =0:jump, >0:increment */
-    /* Current instruction */
-    uint32_t cur_inst;
-
-    /*
-     * The exit word: every field the JIT's per-op epilogue tests for
-     * "leave the fast path", in one aligned 8-byte word so the
-     * epilogue checks them with a single LDR X + CBNZ. Zero means no
-     * interrupt work, not idle and no exit request.
-     *
-     * jit_exit_block_request is the self-modifying-code exit flag:
-     * set by dsp56k_jit_invalidate() whenever a block is invalidated
-     * (which happens from inside a handler running under the JIT when
-     * it writes to P-space), cleared in the JIT block prologue. Avoids
-     * the JIT continuing to execute stale instruction stubs that baked
-     * in pre-write pram words.
-     */
-    union {
-        struct {
-            uint16_t interrupt_state;        /* NONE, FAST or LONG interrupt */
-            uint16_t interrupt_counter;        /* count number of pending interrupts */
-            uint16_t interrupt_pipeline_count; /* used to prefetch correctly the 2 inter instructions */
-            bool is_idle;
-            uint8_t jit_exit_block_request;
-        };
-        uint64_t jit_exit_word;
-    };
-
-    /* "This block touched externally-visible I/O with side effects
-     * that aren't captured in dsp_core_t" flag. Set when a handler
-     * writes a peripheral register that triggers DMA against Xbox
-     * host RAM (concurrent with the main x86 CPU thread), or any
-     * other non-replayable side effect. Cleared in the JIT block
-     * prologue; read by the differential harness to skip the
-     * post-block byte-for-byte compare — diff mode's "snapshot →
-     * JIT → restore → interpreter → compare" only works when all
-     * inputs the handler observes are inside dsp_core_t. Has no
-     * effect when diff mode is off. */
-    uint8_t jit_skip_diff_compare;
-
-    /* The num_inst at which a chained JIT run stops: every block's
-     * chain entry leaves before its first op once num_inst reaches it
-     * (dsp56k_jit_execute_block sets it from dsp_run's budget). */
-    uint32_t jit_chain_limit;
-
-    /* End of the JIT-hot block. dsp_state_diff() compares
-     * [0, offsetof(jit_exit_block_request)) unconditionally and
-     * skips jit_exit_block_request, jit_skip_diff_compare and
-     * jit_chain_limit; keep those last here. */
-
     uint32_t xram[DSP_XRAM_SIZE];
     uint32_t yram[DSP_YRAM_SIZE];
     uint32_t pram[DSP_PRAM_SIZE];
-    const void *pram_opcache[DSP_PRAM_SIZE];
+    dsp_decoded_op_t predecode_table[DSP_PRAM_SIZE];
 
     uint32_t mixbuffer[DSP_MIXBUFFER_SIZE];
 
     /* peripheral space, x:0xffff80-0xffffff */
     uint32_t periph[DSP_PERIPH_SIZE];
 
-    /* Back-pointer to owning DSPState (set by dsp_c.c) */
+    /* Misc */
+    uint32_t loop_rep;      /* executing rep ? */
+    uint32_t pc_on_rep;     /* True if PC is on REP instruction */
+
+    /* Interruptions */
+    uint16_t interrupt_state;        /* NONE, FAST or LONG interrupt */
+    uint16_t interrupt_instr_fetch;        /* vector of the current interrupt */
+    uint16_t interrupt_save_pc;        /* save next pc value before interrupt */
+    uint16_t interrupt_counter;        /* count number of pending interrupts */
+    uint16_t interrupt_ipl_to_raise;     /* save the IPL level to save in the SR register */
+    uint16_t interrupt_pipeline_count; /* used to prefetch correctly the 2 inter instructions */
+    int16_t interrupt_ipl[4];
+    uint16_t interrupt_is_pending[4];
+
+    /* Back-pointer to owning DSPState (set by dsp_emu.c) */
     void *opaque;
 
     /* callbacks */
@@ -155,9 +125,16 @@ struct dsp_core_s {
 
     /* runtime data */
 
+    /* Instructions per second */
 #ifdef DSP_COUNT_IPS
     uint32_t start_time;
 #endif
+    uint32_t num_inst;
+
+    /* Length of current instruction */
+    uint32_t cur_inst_len; /* =0:jump, >0:increment */
+    /* Current instruction */
+    uint32_t cur_inst;
 
     char str_disasm_memory[2][50];     /* Buffer for memory change text in disasm mode */
     uint32_t disasm_memory_ptr;        /* Pointer for memory change in disasm mode */
@@ -191,23 +168,25 @@ struct dsp_core_s {
     uint32_t pc_save;
 #endif
 
-    /* JIT state (opaque DspJitState * — see hw/xbox/mcpx/apu/dsp/interp/dsp56k_jit_arm64.c) */
-    void *jit_state;
-
-    /* WAIT/STOP state survives backend syncs but is not part of VM state. */
-    uint8_t power_state;
 };
 
 /* Functions */
 void dsp56k_reset_cpu(dsp_core_t* dsp);		/* Set dsp_core to use */
 void dsp56k_execute_instruction(dsp_core_t* dsp);	/* Execute 1 instruction */
+const dsp_decoded_op_t *dsp_predecode_word(dsp_core_t* dsp, uint32_t pc);
 
 uint32_t dsp56k_read_memory(dsp_core_t* dsp, int space, uint32_t address);
 void dsp56k_write_memory(dsp_core_t* dsp, int space, uint32_t address, uint32_t value);
-uint32_t *dsp56k_memory_span(dsp_core_t *dsp, int space, uint32_t address,
-                             uint32_t count);
 
 /* Interrupt relative functions */
 void dsp56k_add_interrupt(dsp_core_t* dsp, uint16_t inter);
+
+/* Stack functions conforming to DSP56300 PCU stack asymmetry */
+void dsp_stack_push_ssh(dsp_core_t* dsp, uint32_t value);
+uint32_t dsp_stack_pop_ssh(dsp_core_t* dsp);
+
+static inline int32_t signextend24(uint32_t val) {
+    return (int32_t)(val << 8) >> 8;
+}
 
 #endif	/* DSP_CPU_H */

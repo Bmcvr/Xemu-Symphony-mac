@@ -4,6 +4,7 @@
  * Copyright (c) 2012 espes
  * Copyright (c) 2018-2019 Jannik Vogel
  * Copyright (c) 2019-2025 Matt Borgerson
+ * Copyright (c) 2026 Will Bonnett
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -33,8 +34,6 @@
 #include "qemu/main-loop.h"
 #include "qemu/thread.h"
 #include "system/runstate.h"
-#include "qemu/timer.h"
-#include "exec/icount.h"
 #include "ui/xemu-settings.h"
 
 #include "trace.h"
@@ -86,10 +85,10 @@ typedef struct MCPXAPUState {
     QemuCond idle_cond;
     bool pause_requested;
     bool is_idle;
+    bool is_5_1_active;
 
     MemoryRegion *ram;
     uint8_t *ram_ptr;
-    size_t ram_size;
     MemoryRegion mmio;
 
     MCPXAPUVPState vp;
@@ -99,24 +98,6 @@ typedef struct MCPXAPUState {
     uint32_t regs[0x20000];
 
     int ep_frame_div;
-
-    /*
-     * Deterministic mode (icount): frames run from a virtual-clock timer
-     * on the vCPU thread instead of the host-paced frame thread (apu.c).
-     */
-    struct {
-        bool enabled;
-        bool in_burst;
-        bool rearm;     /* after realize or a load: restart on the grid */
-        bool loaded;    /* after a load: the DSPs take the loaded state */
-        bool voices_inline; /* the tick is running voices on the vCPU */
-        QEMUTimer *timer;
-        /* mcpx-apu/history, filled before a save and read after a load */
-        int64_t deadline;
-        uint32_t dsp_cycles[2];
-        bool dsp_idle[2];
-    } det;
-
     int frame_work_acc_us;
     int frame_count;
     int64_t frame_count_time_us;
@@ -139,41 +120,17 @@ typedef struct MCPXAPUState {
     struct {
         McpxApuDebugMonitorPoint point;
         int16_t frame_buf[256][2]; // 1 EP frame (0x400 bytes)
+        int16_t surround_buf[256][6]; // 1 EP 5.1 frame (0xC00 bytes)
+        float surround_f32[256][6];
         SDL_AudioStream *stream;
         int queued_bytes_low, queued_bytes_high;
     } monitor;
 } MCPXAPUState;
 
-/*
- * Past guest RAM the accessors go through the memory API, which takes the
- * BQL for MMIO. Deterministic voice processing drops such accesses (a guest
- * bug either way): a read returns 0 and a write is lost. It used to run on
- * workers that could not take the BQL the tick holds, and now runs on the
- * vCPU with the same result. Realtime voices run on the frame thread, which
- * holds no BQL, and still take the memory API.
- */
-static inline bool ram_oob_dropped(MCPXAPUState *d)
-{
-    return d->det.enabled && (d->det.voices_inline || !bql_locked());
-}
-
-static inline uint32_t ram_ldl(MCPXAPUState *d, hwaddr addr)
-{
-    if (__builtin_expect(addr + 4 <= d->ram_size, 1)) {
-        return ldl_le_p(&d->ram_ptr[addr]);
-    }
-    if (ram_oob_dropped(d)) {
-        return 0;
-    }
-    return ldl_le_phys(&address_space_memory, addr);
-}
-
 extern MCPXAPUState *g_state; // Used via debug handlers
 extern struct McpxApuDebug g_dbg, g_dbg_cache;
 extern int g_dbg_voice_monitor;
 extern uint64_t g_dbg_muted_voices[4];
-/* This frame fills the debug snapshot: someone reads it (debug.c). */
-extern bool g_dbg_snapshot;
 
 void mcpx_debug_begin_frame(void);
 void mcpx_debug_end_frame(void);
@@ -181,5 +138,6 @@ void mcpx_debug_end_frame(void);
 void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp);
 void mcpx_apu_monitor_finalize(MCPXAPUState *d);
 void mcpx_apu_monitor_frame(MCPXAPUState *d);
+int mcpx_apu_monitor_queued_bytes(MCPXAPUState *d);
 
 #endif
